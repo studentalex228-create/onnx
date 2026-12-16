@@ -1,4 +1,4 @@
-name: Train KittyTune Clean Models (BeatTCN + VoxTCN)
+name: Train KittyTune Clean Models v3 (BeatTCN + VoxTCN)
 
 on:
   workflow_dispatch:
@@ -11,25 +11,29 @@ on:
           - both
           - beattcn
           - voxtcn
-      beattcn_teacher:
-        description: "BeatTCN teacher (final0 = best, small0 = faster labeling)"
+      dataset:
+        description: "FMA dataset (medium = ~3x more clean music, auto-fallbacks to small if disk <27GB)"
         type: choice
-        default: final0
+        default: medium
         options:
-          - final0
-          - small0
+          - medium
+          - small
+      beattcn_tracks:
+        description: "Max clean CC BY / CC0 clips for BeatTCN (medium: up to 2200)"
+        type: string
+        default: "2200"
+      voxtcn_tracks:
+        description: "Max clean CC BY / CC0 clips for VoxTCN (medium: up to 1800)"
+        type: string
+        default: "1800"
       beattcn_epochs:
-        description: "BeatTCN epochs (auto-stops safely before 6h limit)"
+        description: "BeatTCN v3 epochs (auto-stops safely at 305 min)"
         type: string
-        default: "24"
+        default: "35"
       voxtcn_epochs:
-        description: "VoxTCN epochs (auto-stops safely before 6h limit)"
+        description: "VoxTCN v3 epochs (auto-stops safely at 305 min)"
         type: string
-        default: "22"
-      max_tracks:
-        description: "Max clean CC BY / CC0 clips from FMA-small (max ~1005)"
-        type: string
-        default: "1005"
+        default: "32"
 
 jobs:
   train-beattcn:
@@ -37,9 +41,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 355
     steps:
-      - name: Free disk space (~20 GB)
+      - name: Free disk space (~30 GB for FMA-medium)
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost             /opt/hostedtoolcache/CodeQL /usr/share/swift /usr/local/.ghcup             /usr/local/share/chromium /usr/local/share/powershell /usr/share/miniconda
           df -h
 
       - uses: actions/checkout@v4
@@ -54,32 +58,26 @@ jobs:
           pip install --no-cache-dir torch torchaudio --index-url https://download.pytorch.org/whl/cpu
           pip install --no-cache-dir beat-this soxr onnx onnxruntime soundfile librosa pandas tqdm einops rotary-embedding-torch
 
-      - name: Train & quantize BeatTCN v2
+      - name: Train & quantize BeatTCN v3
         env:
           PYTHONUNBUFFERED: "1"
           OMP_NUM_THREADS: "4"
           MKL_NUM_THREADS: "4"
         run: |
-          python scripts/train_beattcn.py \
-            --work-dir /tmp/kt_beat \
-            --out-dir out_beattcn \
-            --teacher "${{ inputs.beattcn_teacher }}" \
-            --max-tracks "${{ inputs.max_tracks }}" \
-            --epochs "${{ inputs.beattcn_epochs }}" \
-            --max-minutes 290
+          python scripts/train_beattcn.py             --work-dir /tmp/kt_beat             --out-dir out_beattcn             --dataset "${{ inputs.dataset }}"             --teacher final0             --max-tracks "${{ inputs.beattcn_tracks }}"             --epochs "${{ inputs.beattcn_epochs }}"             --max-minutes 305
 
-      - name: Publish BeatTCN summary
+      - name: Publish BeatTCN v3 summary
         if: always()
         run: |
           if [ -f out_beattcn/beattcn_summary.md ]; then
             cat out_beattcn/beattcn_summary.md >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      - name: Upload BeatTCN artifacts
+      - name: Upload BeatTCN v3 artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: beattcn-v2-models
+          name: beattcn-v3-models
           path: out_beattcn/
           retention-days: 30
 
@@ -88,9 +86,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 355
     steps:
-      - name: Free disk space (~20 GB)
+      - name: Free disk space (~30 GB for FMA-medium)
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost             /opt/hostedtoolcache/CodeQL /usr/share/swift /usr/local/.ghcup             /usr/local/share/chromium /usr/local/share/powershell /usr/share/miniconda
           df -h
 
       - uses: actions/checkout@v4
@@ -105,30 +103,25 @@ jobs:
           pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
           pip install --no-cache-dir onnx onnxruntime soundfile librosa soxr pandas tqdm mirdata scikit-learn matplotlib
 
-      - name: Train & quantize VoxTCN v2
+      - name: Train & quantize VoxTCN v3
         env:
           PYTHONUNBUFFERED: "1"
           OMP_NUM_THREADS: "4"
           MKL_NUM_THREADS: "4"
         run: |
-          python scripts/train_voxtcn.py \
-            --work-dir /tmp/kt_vox \
-            --out-dir out_voxtcn \
-            --max-tracks "${{ inputs.max_tracks }}" \
-            --epochs "${{ inputs.voxtcn_epochs }}" \
-            --max-minutes 290
+          python scripts/train_voxtcn.py             --work-dir /tmp/kt_vox             --out-dir out_voxtcn             --dataset "${{ inputs.dataset }}"             --max-tracks "${{ inputs.voxtcn_tracks }}"             --epochs "${{ inputs.voxtcn_epochs }}"             --max-minutes 305
 
-      - name: Publish VoxTCN summary
+      - name: Publish VoxTCN v3 summary
         if: always()
         run: |
           if [ -f out_voxtcn/voxtcn_summary.md ]; then
             cat out_voxtcn/voxtcn_summary.md >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      - name: Upload VoxTCN artifacts
+      - name: Upload VoxTCN v3 artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: voxtcn-v2-models
+          name: voxtcn-v3-models
           path: out_voxtcn/
           retention-days: 30
