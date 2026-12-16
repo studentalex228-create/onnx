@@ -1,1 +1,134 @@
+name: Train KittyTune Clean Models (BeatTCN + VoxTCN)
 
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Which model(s) to train in parallel"
+        type: choice
+        default: both
+        options:
+          - both
+          - beattcn
+          - voxtcn
+      beattcn_teacher:
+        description: "BeatTCN teacher (final0 = best, small0 = faster labeling)"
+        type: choice
+        default: final0
+        options:
+          - final0
+          - small0
+      beattcn_epochs:
+        description: "BeatTCN epochs (auto-stops safely before 6h limit)"
+        type: string
+        default: "24"
+      voxtcn_epochs:
+        description: "VoxTCN epochs (auto-stops safely before 6h limit)"
+        type: string
+        default: "22"
+      max_tracks:
+        description: "Max clean CC BY / CC0 clips from FMA-small (max ~1005)"
+        type: string
+        default: "1005"
+
+jobs:
+  train-beattcn:
+    if: ${{ inputs.target == 'both' || inputs.target == 'beattcn' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - name: Free disk space (~20 GB)
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install CPU PyTorch & dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install --no-cache-dir torch torchaudio --index-url https://download.pytorch.org/whl/cpu
+          pip install --no-cache-dir beat-this soxr onnx onnxruntime soundfile librosa pandas tqdm einops rotary-embedding-torch
+
+      - name: Train & quantize BeatTCN v2
+        env:
+          PYTHONUNBUFFERED: "1"
+          OMP_NUM_THREADS: "4"
+          MKL_NUM_THREADS: "4"
+        run: |
+          python scripts/train_beattcn.py \
+            --work-dir /tmp/kt_beat \
+            --out-dir out_beattcn \
+            --teacher "${{ inputs.beattcn_teacher }}" \
+            --max-tracks "${{ inputs.max_tracks }}" \
+            --epochs "${{ inputs.beattcn_epochs }}" \
+            --max-minutes 290
+
+      - name: Publish BeatTCN summary
+        if: always()
+        run: |
+          if [ -f out_beattcn/beattcn_summary.md ]; then
+            cat out_beattcn/beattcn_summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload BeatTCN artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: beattcn-v2-models
+          path: out_beattcn/
+          retention-days: 30
+
+  train-voxtcn:
+    if: ${{ inputs.target == 'both' || inputs.target == 'voxtcn' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - name: Free disk space (~20 GB)
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install CPU PyTorch & dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
+          pip install --no-cache-dir onnx onnxruntime soundfile librosa soxr pandas tqdm mirdata scikit-learn matplotlib
+
+      - name: Train & quantize VoxTCN v2
+        env:
+          PYTHONUNBUFFERED: "1"
+          OMP_NUM_THREADS: "4"
+          MKL_NUM_THREADS: "4"
+        run: |
+          python scripts/train_voxtcn.py \
+            --work-dir /tmp/kt_vox \
+            --out-dir out_voxtcn \
+            --max-tracks "${{ inputs.max_tracks }}" \
+            --epochs "${{ inputs.voxtcn_epochs }}" \
+            --max-minutes 290
+
+      - name: Publish VoxTCN summary
+        if: always()
+        run: |
+          if [ -f out_voxtcn/voxtcn_summary.md ]; then
+            cat out_voxtcn/voxtcn_summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload VoxTCN artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: voxtcn-v2-models
+          path: out_voxtcn/
+          retention-days: 30
