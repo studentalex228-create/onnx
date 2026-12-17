@@ -47,42 +47,36 @@ from scipy.signal import fftconvolve, lfilter
 from sklearn.metrics import average_precision_score, f1_score, roc_auc_score
 
 SR, N_FFT, HOP, N_MELS, FPS, CHUNK = 22050, 1024, 441, 128, 50.0, 1500
-T_FFT, T_HOP, T_FRAMES = 4096, 1024, 474
-SEG_SAMP = (T_FRAMES - 1) * T_HOP  # 10.99 s @ 44.1 kHz
+T_FFT, T_HOP, T_FRAMES = 4096, 1024, 476
+SEG_SAMP = 485100  # Exact SCNet static contract [1, 4, 2049, 476]
 MEL_U8_MAX = 11.475
 
 
 def hz_to_mel_slaney(hz):
     f_sp = 200.0 / 3.0
-    min_log_hz, min_log_mel, logstep = 1000.0, 15.0, math.log(6.4) / 27.0
-    return min_log_mel + math.log(hz / min_log_hz) / logstep if hz >= min_log_hz else hz / f_sp
+    return hz / f_sp if hz < 1000.0 else 1000.0 / f_sp + math.log(hz / 1000.0) / (math.log(6.4) / 27.0)
 
 
 def mel_to_hz_slaney(mel):
     f_sp = 200.0 / 3.0
-    min_log_hz, min_log_mel, logstep = 1000.0, 15.0, math.log(6.4) / 27.0
-    return min_log_hz * math.exp(logstep * (mel - min_log_mel)) if mel >= min_log_mel else f_sp * mel
+    return mel * f_sp if mel < 1000.0 / f_sp else 1000.0 * math.exp((math.log(6.4) / 27.0) * (mel - 1000.0 / f_sp))
 
 
 def build_beat_filterbank():
+    m0, m1 = hz_to_mel_slaney(30.0), hz_to_mel_slaney(11000.0)
+    edges = [mel_to_hz_slaney(m0 + (m1 - m0) * i / (N_MELS + 1)) for i in range(N_MELS + 2)]
     bins = N_FFT // 2 + 1
-    freqs = np.linspace(0.0, SR / 2.0, bins)
-    mel_min, mel_max = hz_to_mel_slaney(30.0), hz_to_mel_slaney(11000.0)
-    edges = [mel_to_hz_slaney(mel_min + (mel_max - mel_min) * i / (N_MELS + 1)) for i in range(N_MELS + 2)]
-    fb = np.zeros((N_MELS, bins), np.float32)
+    fb = np.zeros((N_MELS, bins), dtype=np.float64)
     for m in range(N_MELS):
-        fl, fc, fr = edges[m], edges[m + 1], edges[m + 2]
-        w = np.zeros(bins, np.float32)
-        up = (freqs >= fl) & (freqs <= fc)
-        dn = (freqs > fc) & (freqs <= fr)
-        w[up] = (freqs[up] - fl) / max(fc - fl, 1e-12)
-        w[dn] = (fr - freqs[dn]) / max(fr - fc, 1e-12)
-        fb[m] = w * (2.0 / max(fr - fl, 1e-12))
+        l, c, r = edges[m], edges[m + 1], edges[m + 2]
+        for b in range(max(0, int(math.floor(l * N_FFT / SR))), min(bins - 1, int(math.ceil(r * N_FFT / SR))) + 1):
+            hz = b * SR / N_FFT
+            fb[m, b] = max(0.0, min((hz - l) / (c - l) if c > l else 0.0, (r - hz) / (r - c) if r > c else 0.0))
     return fb
 
 
 BEAT_FB = build_beat_filterbank()
-HANN = np.hanning(N_FFT + 1)[:-1].astype(np.float32)
+HANN = 0.5 - 0.5 * np.cos(2 * np.pi * np.arange(N_FFT) / N_FFT)
 
 
 def app_mel(pcm22050):
@@ -291,8 +285,8 @@ def _label_one_clip(args_tuple):
             return None
         mean_sh = float(tgt[tgt >= 0].mean())
         return (encode_mel_u8(mel_full[:take]), encode_tgt_u8(tgt), int(take), max_share, mean_sh, path)
-    except Exception:
-        return None
+    except Exception as e:
+        return ("ERR", f"{os.path.basename(path)}: {type(e).__name__}: {e}")
 
 
 def download_file(url, dst):
@@ -968,6 +962,15 @@ def run_labeling(args, n_cpus, t_global):
         print("[2/5] Downloading SCNet teacher (MIT)...", flush=True)
         download_file("https://huggingface.co/sneoww98/KittyTune-AutoMix/resolve/main/scnet.int8.onnx", scnet_path)
 
+    # Immediate 1-clip SCNet contract self-test (fails in 2s instead of 20m if anything mismatches!)
+    import onnxruntime as _ort_chk
+    _so_chk = _ort_chk.SessionOptions(); _so_chk.intra_op_num_threads = min(2, n_cpus); _so_chk.inter_op_num_threads = 1
+    _sess_chk = _ort_chk.InferenceSession(scnet_path, _so_chk, providers=["CPUExecutionProvider"])
+    _sh_chk = vocal_share(np.random.randn(SEG_SAMP).astype(np.float32) * 0.1, _sess_chk)
+    assert _sh_chk.size >= 50 and np.isfinite(_sh_chk).all(), f"SCNet self-test failed: shape={_sh_chk.shape}"
+    print(f"[check] SCNet self-test OK: input={_sess_chk.get_inputs()[0].shape}, share_len={len(_sh_chk)}", flush=True)
+    del _sess_chk
+
     dual_window = True
     n_workers = min(4, max(1, n_cpus // 2)) if n_cpus >= 4 else 1
     threads_per_worker = max(1, n_cpus // n_workers)
@@ -977,7 +980,7 @@ def run_labeling(args, n_cpus, t_global):
     t0 = time.time()
     label_cap_min = args.max_minutes if args.mode == "label" else min(130.0, args.max_minutes * 0.43)
     tasks = [(f, dual_window) for f in files]
-    done_cnt = 0
+    done_cnt = n_err = 0
     with ProcessPoolExecutor(
         max_workers=n_workers, initializer=_init_scnet_worker, initargs=(scnet_path, threads_per_worker)
     ) as ex:
@@ -985,6 +988,11 @@ def run_labeling(args, n_cpus, t_global):
         for fut in as_completed(futs):
             done_cnt += 1
             res = fut.result()
+            if isinstance(res, tuple) and len(res) == 2 and res[0] == "ERR":
+                n_err += 1
+                if n_err <= 5:
+                    print(f"  [warn] shard {args.shard_idx} worker error #{n_err}: {res[1]}", flush=True)
+                continue
             if res is not None:
                 mel_u8, tgt_u8, take, max_sh, mean_sh, fpath = res
                 real_items.append((mel_u8, tgt_u8, take, mean_sh, False))
