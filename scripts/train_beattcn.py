@@ -1,42 +1,78 @@
 #!/usr/bin/env python3
-"""KittyTune BeatTCN v3 (2D Spectral Frontend + Depthwise-Separable TCN + Unbiased Multi-Term KD).
-Fixes v2 downbeat over-firing (unbiased BCE + T=2 KD + clamped SmoothL1, channel weight 2.0x),
-adds 2D time-frequency frontend for chord/bar/kick separation, and uses FMA-medium (~2200 clean clips).
-Drop-in MIT replacement for Nirovi: input_spectrogram [1,1500,128] -> beat [1,1500], downbeat [1,1500].
+"""KittyTune BeatTCN v5 MAX — Parallel-Sharded 2-Teacher Ensemble + TriSpec2D + Masked Bottleneck MHSA + EMA.
+
+Supports three execution modes:
+  --mode label : Extracts 1/N shard of genre-prioritized clean FMA CC BY/CC0, labels with 2-teacher
+                 MIT ensemble (Beat This! final0 + final1), saves compact compressed shard (.npz).
+  --mode train : Loads all labeled shards, trains BeatTCN v5 MAX with EMA + full KittyTune battle-window
+                 & mastering augmentations, runs Auto-Best QDQ INT8 selection (MinMax vs Entropy),
+                 evaluates with exact 28ms LSQ battle-grid decoder, exports ONNX FP32 + INT8.
+  --mode all   : Single-process end-to-end (for Colab / Kaggle GPU).
+
+ONNX Contract (100% drop-in compatible with KittyTune OnnxBeatTracker):
+  Input : input_spectrogram [1, 1500, 128] float32
+  Output: beat [1, 1500] float32, downbeat [1, 1500] float32
 """
-import argparse, copy, glob, hashlib, inspect, math, os, shutil, subprocess, time, zipfile
-import numpy as np, onnx, onnxruntime as ort, pandas as pd, soundfile as sf, soxr, torch
+import argparse
+import copy
+import gc
+import glob
+import hashlib
+import inspect
+import math
+import os
+import shutil
+import subprocess
+import time
+import zipfile
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import soundfile as sf
+import soxr
+import torch
+import torch.nn as nn
 import torch.nn.functional as F
-from onnxruntime.quantization import CalibrationDataReader, CalibrationMethod, QuantFormat, QuantType, quantize_static
 
 SR, N_FFT, HOP, N_MELS, FPS, CHUNK, BORDER = 22050, 1024, 441, 128, 50.0, 1500, 6
+APP_LEFT_PAD = 6
+MEL_U8_MAX = 11.475  # step = 0.045, max err = 0.0225 (below aug noise floor)
 
 
 def hz_to_mel_slaney(hz):
     f_sp = 200.0 / 3.0
-    return hz / f_sp if hz < 1000.0 else 1000.0 / f_sp + math.log(hz / 1000.0) / (math.log(6.4) / 27.0)
+    min_log_hz, min_log_mel, logstep = 1000.0, 15.0, math.log(6.4) / 27.0
+    return min_log_mel + math.log(hz / min_log_hz) / logstep if hz >= min_log_hz else hz / f_sp
 
 
 def mel_to_hz_slaney(mel):
     f_sp = 200.0 / 3.0
-    return mel * f_sp if mel < 1000.0 / f_sp else 1000.0 * math.exp((math.log(6.4) / 27.0) * (mel - 1000.0 / f_sp))
+    min_log_hz, min_log_mel, logstep = 1000.0, 15.0, math.log(6.4) / 27.0
+    return min_log_hz * math.exp(logstep * (mel - min_log_mel)) if mel >= min_log_mel else f_sp * mel
 
 
 def build_beat_filterbank():
-    m0, m1 = hz_to_mel_slaney(30.0), hz_to_mel_slaney(11000.0)
-    edges = [mel_to_hz_slaney(m0 + (m1 - m0) * i / (N_MELS + 1)) for i in range(N_MELS + 2)]
     bins = N_FFT // 2 + 1
-    fb = np.zeros((N_MELS, bins), dtype=np.float64)
+    freqs = np.linspace(0.0, SR / 2.0, bins)
+    mel_min, mel_max = hz_to_mel_slaney(30.0), hz_to_mel_slaney(11000.0)
+    edges = [mel_to_hz_slaney(mel_min + (mel_max - mel_min) * i / (N_MELS + 1)) for i in range(N_MELS + 2)]
+    fb = np.zeros((N_MELS, bins), np.float32)
     for m in range(N_MELS):
-        l, c, r = edges[m], edges[m + 1], edges[m + 2]
-        for b in range(max(0, int(math.floor(l * N_FFT / SR))), min(bins - 1, int(math.ceil(r * N_FFT / SR))) + 1):
-            hz = b * SR / N_FFT
-            fb[m, b] = max(0.0, min((hz - l) / (c - l) if c > l else 0.0, (r - hz) / (r - c) if r > c else 0.0))
+        fl, fc, fr = edges[m], edges[m + 1], edges[m + 2]
+        w = np.zeros(bins, np.float32)
+        up = (freqs >= fl) & (freqs <= fc)
+        dn = (freqs > fc) & (freqs <= fr)
+        w[up] = (freqs[up] - fl) / max(fc - fl, 1e-12)
+        w[dn] = (fr - freqs[dn]) / max(fr - fc, 1e-12)
+        fb[m] = w * (2.0 / max(fr - fl, 1e-12))
     return fb
 
 
 BEAT_FB = build_beat_filterbank()
-HANN = 0.5 - 0.5 * np.cos(2 * np.pi * np.arange(N_FFT) / N_FFT)
+HANN = np.hanning(N_FFT + 1)[:-1].astype(np.float32)
 
 
 def app_mel(pcm22050):
@@ -67,7 +103,7 @@ def chunkify(mel):
     if mel.shape[0] >= CHUNK:
         return mel[:CHUNK], CHUNK
     out = np.zeros((CHUNK, N_MELS), np.float32)
-    out[:mel.shape[0]] = mel
+    out[: mel.shape[0]] = mel
     return out, mel.shape[0]
 
 
@@ -75,7 +111,50 @@ def download_file(url, dst):
     subprocess.run(["wget", "-q", "--tries=5", "--timeout=45", "--retry-connrefused", url, "-O", dst], check=True)
 
 
-def prepare_fma_clean(work_dir, max_tracks, dataset="medium"):
+def encode_mel_u8(mel_f32):
+    return np.clip(np.round(mel_f32 * (255.0 / MEL_U8_MAX)), 0, 255).astype(np.uint8)
+
+
+def decode_mel_u8(mel_u8):
+    return mel_u8.astype(np.float32) * (MEL_U8_MAX / 255.0)
+
+
+def save_beat_shard(path, items):
+    """Saves compact shard: concatenated active uint8 mel + float16 beat/downbeat logits."""
+    if not items:
+        raise RuntimeError("No items to save in BeatTCN shard!")
+    mels, beats, downs, valids = [], [], [], []
+    for m_u8, b_f16, d_f16, v in items:
+        v = int(v)
+        mels.append(m_u8[:v])
+        beats.append(b_f16[:v])
+        downs.append(d_f16[:v])
+        valids.append(v)
+    np.savez_compressed(
+        path,
+        mels=np.concatenate(mels, axis=0),
+        beats=np.concatenate(beats, axis=0),
+        downs=np.concatenate(downs, axis=0),
+        valids=np.array(valids, dtype=np.int32),
+    )
+    print(f"[shard] Saved {len(items)} clips to {path} ({os.path.getsize(path)/1e6:.1f} MB)", flush=True)
+
+
+def load_beat_shards(shard_paths):
+    items = []
+    for sp in sorted(shard_paths):
+        z = np.load(sp)
+        mels, beats, downs, valids = z["mels"], z["beats"], z["downs"], z["valids"]
+        pos = 0
+        for v in valids:
+            v = int(v)
+            items.append((mels[pos : pos + v], beats[pos : pos + v], downs[pos : pos + v], v))
+            pos += v
+        print(f"[shard] Loaded {len(valids)} clips from {os.path.basename(sp)}", flush=True)
+    return items
+
+
+def prepare_fma_clean_shard(work_dir, max_tracks, dataset="medium", shard_idx=0, num_shards=1):
     meta_csv = os.path.join(work_dir, "fma_metadata", "raw_tracks.csv")
     if not os.path.exists(meta_csv):
         meta_zip = os.path.join(work_dir, "fma_meta.zip")
@@ -92,25 +171,45 @@ def prepare_fma_clean(work_dir, max_tracks, dataset="medium"):
     lic_col = [c for c in tr.columns if "licen" in c.lower()]
     col = "license_url" if "license_url" in tr.columns else lic_col[0]
     lic = tr[col].astype(str).str.lower()
-    ok = (lic.str.contains("/by/|attribution", regex=True)
-          & ~lic.str.contains("nc|noncommercial|nd|noderivatives|sa|sharealike", regex=True)
-         ) | lic.str.contains("zero|cc0|public", regex=True)
-    keep = set(tr.loc[ok.fillna(False), "track_id"].astype(int))
-    print(f"[1/5] Clean CC BY / CC0 / Public Domain in metadata: {len(keep)} / {len(tr)}", flush=True)
+    ok = (
+        lic.str.contains("/by/|attribution", regex=True)
+        & ~lic.str.contains("nc|noncommercial|nd|noderivatives|sa|sharealike", regex=True)
+    ) | lic.str.contains("zero|cc0|public", regex=True)
 
-    mp3_dir = os.path.join(work_dir, "fma_clean_mp3")
+    clean_df = tr.loc[ok.fillna(False)].copy()
+    keep = set(clean_df["track_id"].astype(int))
+
+    gcol = "track_genres" if "track_genres" in clean_df.columns else None
+    prio_ids, normal_ids, low_ids = set(), set(), set()
+    if gcol is not None:
+        gstr = clean_df[gcol].astype(str).str.lower()
+        is_rhythmic = gstr.str.contains(
+            "electronic|hip-hop|hip hop|rap|pop|rock|funk|soul|r&b|house|techno|dance|punk|metal|disco|dubstep|drum|trap|reggae|club|electro|synth",
+            regex=True,
+        )
+        is_beatless = gstr.str.contains(
+            "ambient|drone|noise|field recording|spoken|sound effects|poetry|interview|minimalism|avant-garde",
+            regex=True,
+        ) & ~is_rhythmic
+        prio_ids = set(clean_df.loc[is_rhythmic, "track_id"].astype(int))
+        low_ids = set(clean_df.loc[is_beatless, "track_id"].astype(int))
+        normal_ids = keep - prio_ids - low_ids
+    else:
+        normal_ids = keep
+
+    mp3_dir = os.path.join(work_dir, f"fma_clean_mp3_s{shard_idx}")
     os.makedirs(mp3_dir, exist_ok=True)
     existing = sorted(glob.glob(os.path.join(mp3_dir, "*.mp3")))
     used_dataset = dataset
     if not existing:
         free_gb = shutil.disk_usage(work_dir).free / (1024 ** 3)
-        use_med = (dataset == "medium") and (free_gb >= 27.0)
+        use_med = (dataset == "medium") and (free_gb >= 26.0)
         if dataset == "medium" and not use_med:
-            print(f"[1/5] Only {free_gb:.1f} GB free (<27 GB) — falling back to fma_small.zip", flush=True)
+            print(f"[1/5] Only {free_gb:.1f} GB free (<26 GB) — falling back to fma_small.zip", flush=True)
         used_dataset = "medium" if use_med else "small"
         arch_name = f"fma_{used_dataset}.zip"
         arch_path = os.path.join(work_dir, arch_name)
-        print(f"[1/5] Downloading {arch_name} (free disk: {free_gb:.1f} GB)...", flush=True)
+        print(f"[1/5] Shard {shard_idx}/{num_shards}: Downloading {arch_name} (free disk: {free_gb:.1f} GB)...", flush=True)
         try:
             download_file(f"https://os.unil.cloud.switch.ch/fma/{arch_name}", arch_path)
         except Exception as e:
@@ -124,181 +223,322 @@ def prepare_fma_clean(work_dir, max_tracks, dataset="medium"):
                 download_file("https://os.unil.cloud.switch.ch/fma/fma_small.zip", arch_path)
             else:
                 raise
-        extracted = 0
+
         with zipfile.ZipFile(arch_path, "r") as zf:
             members = [m for m in zf.namelist() if m.endswith(".mp3")]
-            # Deterministic shuffle so max_tracks spans diverse genres/folders instead of just 000..040
+            # Deterministic global order identical across all shards!
             rng = np.random.default_rng(0)
-            for idx_m in rng.permutation(len(members)):
-                member = members[idx_m]
-                base = os.path.basename(member)
+            b_prio, b_norm, b_low = [], [], []
+            for m in sorted(members):
+                base = os.path.basename(m)
                 try:
                     tid = int(base[:-4])
                 except ValueError:
                     continue
-                if tid in keep:
-                    with zf.open(member) as sf_, open(os.path.join(mp3_dir, base), "wb") as df_:
-                        shutil.copyfileobj(sf_, df_)
-                    extracted += 1
-                    if extracted >= max_tracks:
-                        break
+                if tid in prio_ids:
+                    b_prio.append(m)
+                elif tid in normal_ids:
+                    b_norm.append(m)
+                elif tid in low_ids:
+                    b_low.append(m)
+            rng.shuffle(b_prio); rng.shuffle(b_norm); rng.shuffle(b_low)
+            ordered = (b_prio + b_norm + b_low[: max(50, int(max_tracks * 0.08))])[:max_tracks]
+            my_members = [m for idx_m, m in enumerate(ordered) if (idx_m % num_shards) == shard_idx]
+            for member in my_members:
+                base = os.path.basename(member)
+                with zf.open(member) as sf_, open(os.path.join(mp3_dir, base), "wb") as df_:
+                    shutil.copyfileobj(sf_, df_)
         os.remove(arch_path)
-        print(f"[1/5] Extracted {extracted} clean MP3s from {arch_name} (zip deleted)", flush=True)
+        print(
+            f"[1/5] Shard {shard_idx}/{num_shards}: Extracted {len(my_members)} / {len(ordered)} clean MP3s from {arch_name} "
+            f"(rhythmic={len(b_prio)}, normal={len(b_norm)}, low={len(b_low)}; zip deleted)",
+            flush=True,
+        )
         existing = sorted(glob.glob(os.path.join(mp3_dir, "*.mp3")))
-    return existing[:max_tracks], used_dataset
+    return existing, used_dataset, mp3_dir
 
 
-class FastSpec2D(torch.nn.Module):
-    """Compact 2D time-frequency frontend: [B, T, 128] -> [B, out_c, T]."""
-    def __init__(self, out_c=256, c1=16, c2=24, c3=32):
+# ---------------- BeatTCN v5 MAX Architecture ----------------
+
+class TriSpec2D(nn.Module):
+    """3-channel 2D spectral frontend:
+      ch0: raw log1p mel
+      ch1: active-frame mean-centered mel (loudness/mastering invariant)
+      ch2: positive half-wave-rectified temporal flux relu(x[t] - x[t-1]) (transient onset detector)
+    """
+    def __init__(self, out_c=224, c1=16, c2=24, c3=32):
         super().__init__()
-        self.c1 = torch.nn.Conv2d(1, c1, kernel_size=(3, 3), stride=(1, 2), padding=(1, 1), bias=False)
-        self.n1 = torch.nn.BatchNorm2d(c1)
-        self.c2 = torch.nn.Conv2d(c1, c2, kernel_size=(3, 3), stride=(1, 2), padding=(1, 1), bias=False)
-        self.n2 = torch.nn.BatchNorm2d(c2)
-        self.c3 = torch.nn.Conv2d(c2, c3, kernel_size=(3, 3), stride=(1, 2), padding=(1, 1), bias=False)
-        self.n3 = torch.nn.BatchNorm2d(c3)
-        self.pool = torch.nn.MaxPool2d(kernel_size=(1, 2), stride=(1, 2))  # 16 -> 8
+        self.c1 = nn.Conv2d(3, c1, kernel_size=(3, 3), stride=(1, 2), padding=(1, 1), bias=False)
+        self.n1 = nn.BatchNorm2d(c1)
+        self.c2 = nn.Conv2d(c1, c2, kernel_size=(3, 3), stride=(1, 2), padding=(1, 1), bias=False)
+        self.n2 = nn.BatchNorm2d(c2)
+        self.c3 = nn.Conv2d(c2, c3, kernel_size=(3, 3), stride=(1, 2), padding=(1, 1), bias=False)
+        self.n3 = nn.BatchNorm2d(c3)
+        self.pool = nn.MaxPool2d(kernel_size=(1, 2), stride=(1, 2))
         self.flat_c = c3 * 8
-        self.proj_c = torch.nn.Conv1d(self.flat_c, out_c, 1, bias=False)
-        self.proj_n = torch.nn.BatchNorm1d(out_c)
+        self.proj_c = nn.Conv1d(self.flat_c, out_c, 1, bias=False)
+        self.proj_n = nn.BatchNorm1d(out_c)
 
     def forward(self, x):
-        h = x.unsqueeze(1)
-        h = torch.relu(self.n1(self.c1(h)))
-        h = torch.relu(self.n2(self.c2(h)))
-        h = self.pool(torch.relu(self.n3(self.c3(h))))
+        active = (x.abs().sum(dim=-1, keepdim=True) > 1.0).to(x.dtype)
+        denom = active.sum(dim=1, keepdim=True).clamp(min=1.0)
+        x_mean = (x * active).sum(dim=1, keepdim=True) / denom
+        x_rel = (x - x_mean) * active
+        x_prev = torch.cat([x[:, :1, :], x[:, :-1, :]], dim=1)
+        x_flux = F.relu(x - x_prev) * active
+        h = torch.stack([x, x_rel, x_flux], dim=1)  # [B, 3, T, 128]
+        h = F.relu(self.n1(self.c1(h)))
+        h = F.relu(self.n2(self.c2(h)))
+        h = self.pool(F.relu(self.n3(self.c3(h))))
         h = h.permute(0, 1, 3, 2).reshape(x.shape[0], self.flat_c, -1)
-        return torch.relu(self.proj_n(self.proj_c(h)))
+        return F.relu(self.proj_n(self.proj_c(h))), active.squeeze(-1)
 
     def fuse(self):
-        self.c1 = torch.nn.utils.fuse_conv_bn_eval(self.c1, self.n1); self.n1 = torch.nn.Identity()
-        self.c2 = torch.nn.utils.fuse_conv_bn_eval(self.c2, self.n2); self.n2 = torch.nn.Identity()
-        self.c3 = torch.nn.utils.fuse_conv_bn_eval(self.c3, self.n3); self.n3 = torch.nn.Identity()
-        self.proj_c = torch.nn.utils.fuse_conv_bn_eval(self.proj_c, self.proj_n); self.proj_n = torch.nn.Identity()
+        self.c1 = nn.utils.fuse_conv_bn_eval(self.c1, self.n1); self.n1 = nn.Identity()
+        self.c2 = nn.utils.fuse_conv_bn_eval(self.c2, self.n2); self.n2 = nn.Identity()
+        self.c3 = nn.utils.fuse_conv_bn_eval(self.c3, self.n3); self.n3 = nn.Identity()
+        self.proj_c = nn.utils.fuse_conv_bn_eval(self.proj_c, self.proj_n); self.proj_n = nn.Identity()
 
 
-class DSBlock(torch.nn.Module):
-    def __init__(self, c, dil, drop=0.12):
+class GroupedTCNBlock(nn.Module):
+    def __init__(self, c, dil, groups=16, drop=0.12):
         super().__init__()
-        self.dw1 = torch.nn.Conv1d(c, c, 3, padding=dil, dilation=dil, groups=c, bias=False)
-        self.pw1 = torch.nn.Conv1d(c, c, 1, bias=False)
-        self.n1 = torch.nn.BatchNorm1d(c)
-        self.dp = torch.nn.Dropout(drop)
-        self.dw2 = torch.nn.Conv1d(c, c, 3, padding=dil, dilation=dil, groups=c, bias=False)
-        self.pw2 = torch.nn.Conv1d(c, c, 1, bias=False)
-        self.n2 = torch.nn.BatchNorm1d(c)
+        self.c1 = nn.Conv1d(c, c, 3, padding=dil, dilation=dil, groups=groups, bias=False)
+        self.p1 = nn.Conv1d(c, c, 1, bias=False)
+        self.n1 = nn.BatchNorm1d(c)
+        self.dp = nn.Dropout(drop)
+        self.c2 = nn.Conv1d(c, c, 3, padding=dil, dilation=dil, groups=groups, bias=False)
+        self.p2 = nn.Conv1d(c, c, 1, bias=False)
+        self.n2 = nn.BatchNorm1d(c)
 
     def forward(self, x):
-        h = torch.relu(self.n1(self.pw1(self.dw1(x))))
-        h = self.n2(self.pw2(self.dw2(self.dp(h))))
-        return torch.relu(x + h)
+        h = F.relu(self.n1(self.p1(self.c1(x))))
+        h = self.n2(self.p2(self.c2(self.dp(h))))
+        return F.relu(x + h)
 
     def fuse(self):
-        self.pw1 = torch.nn.utils.fuse_conv_bn_eval(self.pw1, self.n1); self.n1 = torch.nn.Identity()
-        self.pw2 = torch.nn.utils.fuse_conv_bn_eval(self.pw2, self.n2); self.n2 = torch.nn.Identity()
-        self.dp = torch.nn.Identity()
+        self.p1 = nn.utils.fuse_conv_bn_eval(self.p1, self.n1); self.n1 = nn.Identity()
+        self.p2 = nn.utils.fuse_conv_bn_eval(self.p2, self.n2); self.n2 = nn.Identity()
+        self.dp = nn.Identity()
 
 
-class BeatTCNv3(torch.nn.Module):
-    def __init__(self, width=256, drop=0.12):
+class MaskedBottleneckAttnBlock(nn.Module):
+    """Global MHSA at T/4=375 with depthwise Conv pos-encoding & exact zero-tail padding mask."""
+    def __init__(self, d=192, heads=4, ffn_mult=2, drop=0.12):
         super().__init__()
-        self.front = FastSpec2D(out_c=width, c1=16, c2=24, c3=32)
-        self.local = torch.nn.ModuleList([DSBlock(width, d, drop) for d in (1, 2, 4, 8, 16, 32, 64, 128)])
-        self.glob = torch.nn.ModuleList([DSBlock(width, d, drop) for d in (32, 64, 128, 256, 512)])
-        self.head = torch.nn.Conv1d(width, 2, 1)
+        self.d = d
+        self.heads = heads
+        self.hd = d // heads
+        self.scale = float(self.hd ** -0.5)
+        self.pos = nn.Conv1d(d, d, 9, padding=4, groups=d)
+        self.ln1 = nn.LayerNorm(d)
+        self.qkv = nn.Linear(d, 3 * d)
+        self.proj = nn.Linear(d, d)
+        self.dp = nn.Dropout(drop)
+        self.ln2 = nn.LayerNorm(d)
+        self.ff1 = nn.Linear(d, d * ffn_mult)
+        self.ff2 = nn.Linear(d * ffn_mult, d)
+
+    def forward(self, x, mask_bias):
+        x = x + self.pos(x)
+        xt = x.transpose(1, 2)
+        h = self.ln1(xt)
+        B, L, D = h.shape
+        qkv = self.qkv(h).reshape(B, L, 3, self.heads, self.hd).permute(2, 0, 3, 1, 4)
+        q, k, v = qkv[0], qkv[1], qkv[2]
+        att = torch.softmax(torch.matmul(q, k.transpose(-2, -1)) * self.scale + mask_bias, dim=-1)
+        out = torch.matmul(self.dp(att), v).transpose(1, 2).reshape(B, L, D)
+        xt = xt + self.dp(self.proj(out))
+        xt = xt + self.dp(self.ff2(F.relu(self.ff1(self.ln2(xt)))))
+        return xt.transpose(1, 2)
+
+    def fuse(self):
+        self.dp = nn.Identity()
+
+
+class BeatTCNv5(nn.Module):
+    def __init__(self, width=224, attn_d=192, drop=0.12):
+        super().__init__()
+        self.front = TriSpec2D(out_c=width, c1=16, c2=24, c3=32)
+        self.local = nn.ModuleList([GroupedTCNBlock(width, d, groups=16, drop=drop) for d in (1, 2, 4, 8, 16, 32, 64)])
+        self.down = nn.Conv1d(width, attn_d, 4, stride=4, bias=False)
+        self.down_n = nn.BatchNorm1d(attn_d)
+        self.global_tcn = nn.ModuleList([GroupedTCNBlock(attn_d, d, groups=8, drop=drop) for d in (1, 4, 16, 64)])
+        self.attn = nn.ModuleList([MaskedBottleneckAttnBlock(attn_d, heads=4, ffn_mult=2, drop=drop) for _ in range(3)])
+        self.up_proj = nn.Conv1d(attn_d, width, 1, bias=False)
+        self.up_n = nn.BatchNorm1d(width)
+        self.refine = nn.ModuleList([GroupedTCNBlock(width, d, groups=16, drop=drop) for d in (1, 2, 4)])
+        self.down_feat = nn.Conv1d(width, width, 1, bias=False)
+        self.down_feat_n = nn.BatchNorm1d(width)
+        self.head_down = nn.Conv1d(width, 1, 1)
+        self.head_beat = nn.Conv1d(width, 1, 1)
 
     def forward(self, x):
-        h = self.front(x)
+        h, active = self.front(x)
         for b in self.local:
             h = b(h)
-        for b in self.glob:
+        g = F.relu(self.down_n(self.down(h)))
+        # Exact zero-tail attention mask: 20s zero-padded window attends ONLY to its 20s of audio!
+        act_4 = F.max_pool1d(active.unsqueeze(1), kernel_size=4, stride=4)
+        mask_bias = ((1.0 - act_4) * (-1e4)).unsqueeze(1)
+        for b in self.global_tcn:
+            g = b(g)
+        for a in self.attn:
+            g = a(g, mask_bias)
+        g_up = F.interpolate(F.relu(self.up_n(self.up_proj(g))), scale_factor=4.0, mode="linear", align_corners=False)
+        h = h + g_up
+        for b in self.refine:
             h = b(h)
-        return self.head(h).transpose(1, 2)
+        df = F.relu(self.down_feat_n(self.down_feat(h)))
+        d_log = self.head_down(df).squeeze(1)
+        b_log = self.head_beat(h + df).squeeze(1)
+        return torch.stack([b_log, d_log], dim=-1)
 
     def fuse_for_export(self):
         m = copy.deepcopy(self).cpu().eval()
         m.front.fuse()
-        for b in list(m.local) + list(m.glob):
+        for b in list(m.local) + list(m.global_tcn) + list(m.refine):
             b.fuse()
+        for a in m.attn:
+            a.fuse()
+        m.down = nn.utils.fuse_conv_bn_eval(m.down, m.down_n); m.down_n = nn.Identity()
+        m.up_proj = nn.utils.fuse_conv_bn_eval(m.up_proj, m.up_n); m.up_n = nn.Identity()
+        m.down_feat = nn.utils.fuse_conv_bn_eval(m.down_feat, m.down_feat_n); m.down_feat_n = nn.Identity()
         return m
 
 
-class BeatTCNExport(torch.nn.Module):
+class BeatTCNExport(nn.Module):
     def __init__(self, m):
-        super().__init__(); self.m = m
+        super().__init__()
+        self.m = m
+
     def forward(self, x):
-        y = self.m(x); return y[:, :, 0], y[:, :, 1]
+        y = self.m(x)
+        return y[:, :, 0], y[:, :, 1]
 
 
-def pick_peaks(logits, thresh=0.0):
+class ModelEMA:
+    def __init__(self, model, decay=0.996):
+        self.ema = copy.deepcopy(model).eval()
+        self.decay = decay
+        for p in self.ema.parameters():
+            p.requires_grad_(False)
+
+    @torch.no_grad()
+    def update(self, model):
+        d = self.decay
+        for ep, mp in zip(self.ema.parameters(), model.parameters()):
+            ep.mul_(d).add_(mp.detach(), alpha=1.0 - d)
+        for eb, mb in zip(self.ema.buffers(), model.buffers()):
+            eb.copy_(mb)
+
+
+# ---------------- Exact KittyTune Battle Decoder ----------------
+
+def pick_peaks(logits, thresh=0.0, radius=3, min_dist=12):
     n = len(logits)
-    peaks = [i for i in range(n) if logits[i] > thresh and logits[i] >= logits[max(0, i - 3):min(n, i + 4)].max()]
-    dedup, idx = [], 0
-    while idx < len(peaks):
-        mean, c = peaks[idx], 1
-        while idx + 1 < len(peaks) and peaks[idx + 1] - mean <= 1.0:
-            idx += 1; c += 1; mean += (peaks[idx] - mean) / c
-        dedup.append(int(round(mean))); idx += 1
-    sp = []
-    for f in dedup:
-        if not sp or f - sp[-1] >= 12:
-            sp.append(f)
-        elif logits[f] > logits[sp[-1]]:
-            sp[-1] = f
+    if n < 2 * radius + 1:
+        return np.zeros(0, np.float32)
+    cand = []
+    for i in range(radius, n - radius):
+        v = float(logits[i])
+        if v <= thresh:
+            continue
+        win = logits[i - radius : i + radius + 1]
+        if v >= float(win.max()):
+            if i > 0 and logits[i] == logits[i - 1]:
+                continue
+            cand.append(i)
+    if not cand:
+        return np.zeros(0, np.float32)
+    order = sorted(cand, key=lambda idx: -float(logits[idx]))
+    kept = []
+    for idx in order:
+        if all(abs(idx - k) >= min_dist for k in kept):
+            kept.append(idx)
+    kept.sort()
     out = []
-    for f in sp:
-        if f <= 0 or f + 1 >= n:
-            out.append(float(f)); continue
-        l, c, r2 = logits[f - 1], logits[f], logits[f + 1]
-        den = l - 2 * c + r2
-        out.append(f if abs(den) <= 1e-9 else f + max(-0.5, min(0.5, 0.5 * (l - r2) / den)))
-    return out
+    for i in kept:
+        y0, y1, y2 = float(logits[i - 1]), float(logits[i]), float(logits[i + 1])
+        denom = y0 - 2.0 * y1 + y2
+        delta = 0.5 * (y0 - y2) / denom if abs(denom) > 1e-6 else 0.0
+        delta = max(-0.5, min(0.5, delta))
+        out.append((i + delta) / FPS)
+    return np.array(out, np.float32)
 
 
-def peak_prf(pred_logits, tgt_logits, valid, tol_s=0.070):
-    hi = max(valid - BORDER, BORDER + 1)
-    p = np.asarray(pick_peaks(pred_logits[BORDER:hi]), np.float64) / FPS
-    t = np.asarray(pick_peaks(tgt_logits[BORDER:hi]), np.float64) / FPS
-    if len(p) == 0 and len(t) == 0:
+def refine_tempo_and_phase(peaks, gate_ms=28.0):
+    if len(peaks) < 8:
+        return None, 999.0, False, 0
+    diffs = np.diff(peaks)
+    valid_d = diffs[(diffs >= 60.0 / 220.0) & (diffs <= 60.0 / 40.0)]
+    if len(valid_d) < 4:
+        return None, 999.0, False, 0
+    p0 = float(np.median(valid_d))
+    best_inl, best_ph = 0, float(peaks[0])
+    for anchor in peaks[:: max(1, len(peaks) // 16)]:
+        idx = np.round((peaks - anchor) / p0)
+        res = np.abs(peaks - (anchor + idx * p0)) * 1000.0
+        inl = int((res <= gate_ms).sum())
+        if inl > best_inl:
+            best_inl, best_ph = inl, float(anchor)
+    p_cur, ph_cur = p0, best_ph
+    for _ in range(2):
+        idx = np.round((peaks - ph_cur) / p_cur)
+        res = np.abs(peaks - (ph_cur + idx * p_cur)) * 1000.0
+        mask = res <= gate_ms
+        if mask.sum() < 6:
+            break
+        xi, yi = idx[mask], peaks[mask]
+        if np.ptp(xi) < 2:
+            break
+        slope, intercept = np.polyfit(xi, yi, 1)
+        if 60.0 / 220.0 <= slope <= 60.0 / 40.0:
+            p_cur, ph_cur = float(slope), float(intercept)
+    idx = np.round((peaks - ph_cur) / p_cur)
+    res_all = np.abs(peaks - (ph_cur + idx * p_cur)) * 1000.0
+    n_inl = int((res_all <= gate_ms).sum())
+    med_res = float(np.median(res_all))
+    bpm = 60.0 / p_cur
+    ok = (40.0 <= bpm <= 220.0) and (n_inl >= max(8, int(0.75 * len(peaks)))) and (med_res <= gate_ms)
+    return bpm, med_res, ok, n_inl
+
+
+def peak_prf(pred_logits, tgt_logits, start_f, end_f, tol_s=0.070):
+    pp = pick_peaks(pred_logits[start_f:end_f])
+    tp = pick_peaks(tgt_logits[start_f:end_f])
+    if len(tp) == 0 and len(pp) == 0:
         return 1.0, 1.0, 1.0, 0, 0
-    if len(p) == 0 or len(t) == 0:
-        return 0.0, 0.0, 0.0, len(p), len(t)
-    used = np.zeros(len(t), dtype=bool); tp = 0
-    for pi in p:
-        d = np.abs(t - pi); d[used] = 1e9; j = int(np.argmin(d))
-        if d[j] <= tol_s:
-            used[j] = True; tp += 1
-    prec = tp / len(p)
-    rec = tp / len(t)
-    f1 = 2.0 * tp / (len(p) + len(t))
-    return prec, rec, f1, len(p), len(t)
+    if len(tp) == 0:
+        return 0.0, 1.0, 0.0, len(pp), 0
+    if len(pp) == 0:
+        return 1.0, 0.0, 0.0, 0, len(tp)
+    used = np.zeros(len(tp), bool)
+    hit = 0
+    for p in pp:
+        d = np.abs(tp - p)
+        j = int(np.argmin(d))
+        if d[j] <= tol_s and not used[j]:
+            used[j] = True
+            hit += 1
+    pr = hit / len(pp)
+    rc = hit / len(tp)
+    f1 = 2 * pr * rc / (pr + rc) if (pr + rc) > 0 else 0.0
+    return pr, rc, f1, len(pp), len(tp)
 
 
-def bpm_of(logits):
-    pk = pick_peaks(logits)
-    if len(pk) < 8:
-        return None, len(pk)
-    return round(60.0 / float(np.median(np.diff(pk)) / FPS), 1), len(pk)
+def downbeat_modal_interval(b_peaks, d_peaks):
+    if len(b_peaks) < 8 or len(d_peaks) < 3:
+        return None
+    b_idx = [int(np.argmin(np.abs(b_peaks - dp))) for dp in d_peaks]
+    diffs = [b_idx[i + 1] - b_idx[i] for i in range(len(b_idx) - 1) if b_idx[i + 1] > b_idx[i]]
+    if not diffs:
+        return None
+    vals, cnts = np.unique(diffs, return_counts=True)
+    return int(vals[int(np.argmax(cnts))])
 
 
-def grid_residual_ms(pk, true_bpm):
-    if len(pk) < 4 or true_bpm <= 0:
-        return float("nan")
-    per = 60.0 / true_bpm
-    times = np.asarray(pk, np.float64) / FPS
-    ang = 2.0 * np.pi * (times % per) / per
-    ph0 = (math.atan2(np.sin(ang).mean(), np.cos(ang).mean()) / (2.0 * np.pi) * per) % per
-    errs = np.abs(((times - ph0 + per / 2.0) % per) - per / 2.0) * 1000.0
-    return float(np.median(errs))
-
-
-def peaks_agree(pa, pb, tol_s=0.028):
-    pa, pb = np.asarray(pa, np.float64) / FPS, np.asarray(pb, np.float64) / FPS
-    if len(pa) == 0 or len(pb) == 0:
-        return 0.0
-    return float(np.mean([np.min(np.abs(pb - p)) <= tol_s for p in pa]))
-
+# ---------------- Augmentations & Loss ----------------
 
 def freq_shift_mel(mel, shift):
     if shift == 0:
@@ -314,73 +554,166 @@ def freq_shift_mel(mel, shift):
     return out
 
 
+def time_stretch_mel_and_tgt(mel, tgt, valid, factor):
+    new_v = max(250, min(CHUNK, int(round(valid * factor))))
+    if new_v == valid:
+        return mel, tgt, valid
+    src_t = np.linspace(0.0, valid - 1.0, new_v, dtype=np.float32)
+    i0 = np.floor(src_t).astype(np.int32)
+    i1 = np.minimum(i0 + 1, valid - 1)
+    w = (src_t - i0)[:, None]
+    m_out = np.zeros_like(mel)
+    t_out = np.full_like(tgt, -12.0)
+    m_out[:new_v] = (1.0 - w) * mel[i0] + w * mel[i1]
+    t_clamped = np.clip(tgt[:valid], -12.0, 12.0)
+    t_out[:new_v] = (1.0 - w) * t_clamped[i0] + w * t_clamped[i1]
+    return m_out, t_out, new_v
+
+
+def mel_mastering_aug(mel_active):
+    lin = np.expm1(np.clip(mel_active, 0.0, 14.0))
+    gamma = float(np.random.uniform(0.65, 1.15))
+    gain = float(np.exp(np.random.uniform(math.log(0.25), math.log(3.8))))
+    out = np.log1p(gain * np.power(np.maximum(lin, 0.0), gamma)).astype(np.float32)
+    if np.random.rand() < 0.50:
+        tilt = np.linspace(
+            float(np.random.uniform(-0.40, 0.40)),
+            float(np.random.uniform(-0.40, 0.40)),
+            N_MELS,
+            dtype=np.float32,
+        )
+        out = np.clip(out + tilt[None, :], 0.0, None)
+    return out
+
+
 class InMemDistillSet(torch.utils.data.Dataset):
     def __init__(self, items, train=True):
         self.items, self.train = items, train
+
     def __len__(self):
         return len(self.items)
+
     def __getitem__(self, i):
-        mel_h, beat_h, down_h, valid = self.items[i]
-        mel = mel_h.astype(np.float32).copy()
-        tgt = np.stack([beat_h, down_h], axis=-1).astype(np.float32)
+        mel_u8, beat_h, down_h, valid = self.items[i]
+        v = min(int(valid), CHUNK)
+        mel = np.zeros((CHUNK, N_MELS), np.float32)
+        mel[:v] = decode_mel_u8(mel_u8[:v])
+        tgt = np.full((CHUNK, 2), -12.0, np.float32)
+        tgt[:v, 0] = beat_h[:v].astype(np.float32)
+        tgt[:v, 1] = down_h[:v].astype(np.float32)
+        valid = v
+        left_pad = 0
+
         if self.train:
-            # 1) Random time crop + zero tail (simulates 20-24s windows in KittyTune)
-            if valid > 950 and np.random.rand() < 0.40:
-                nl = int(np.random.randint(850, valid))
-                st = int(np.random.randint(0, valid - nl + 1))
-                m2 = np.zeros_like(mel); t2 = np.full_like(tgt, -12.0)
-                m2[:nl] = mel[st:st + nl]; t2[:nl] = tgt[st:st + nl]
-                mel, tgt, valid = m2, t2, nl
-            # 2) Random phase/time shift (0..24 frames)
-            elif valid > 60 and np.random.rand() < 0.40:
-                sh = int(np.random.randint(1, 25))
-                m2 = np.zeros_like(mel); t2 = np.full_like(tgt, -12.0)
+            # 2% pure silence / noise negative
+            if np.random.rand() < 0.02:
+                mel = np.maximum(0.0, np.random.randn(CHUNK, N_MELS).astype(np.float32) * 0.02)
+                tgt = np.full((CHUNK, 2), -12.0, np.float32)
+                return torch.from_numpy(mel), torch.from_numpy(tgt), 0, CHUNK
+
+            # 1) Tempo / time-stretch (+/-14%)
+            if valid > 600 and np.random.rand() < 0.35:
+                fac = float(np.random.uniform(0.86, 1.14))
+                mel, tgt, valid = time_stretch_mel_and_tgt(mel, tgt, valid, fac)
+
+            # 2) Exact KittyTune battle windowing (50%): 18-25s crop at [6 : 6+nl] + zero tail
+            if valid > 950 and np.random.rand() < 0.50:
+                max_nl = min(valid, CHUNK - APP_LEFT_PAD - 20)
+                nl = int(np.random.randint(850, max(851, max_nl)))
+                st = int(np.random.randint(0, max(1, valid - nl + 1)))
+                lp = APP_LEFT_PAD if np.random.rand() < 0.85 else 0
+                m2 = np.zeros_like(mel)
+                t2 = np.full_like(tgt, -12.0)
+                m2[lp : lp + nl] = mel[st : st + nl]
+                t2[lp : lp + nl] = tgt[st : st + nl]
+                mel, tgt, left_pad, valid = m2, t2, lp, nl
+            elif valid > 60 and np.random.rand() < 0.35:
+                sh = int(np.random.randint(1, 30))
+                m2 = np.zeros_like(mel)
+                t2 = np.full_like(tgt, -12.0)
                 nl = valid - sh
-                m2[:nl] = mel[sh:valid]; t2[:nl] = tgt[sh:valid]
-                mel, tgt, valid = m2, t2, nl
-            # 3) Pitch/mel-bin shift (±2 bins) — big boost for harmonic downbeat generalization
-            if np.random.rand() < 0.45:
+                m2[:nl] = mel[sh:valid]
+                t2[:nl] = tgt[sh:valid]
+                mel, tgt, left_pad, valid = m2, t2, 0, nl
+
+            # 3) Pitch/mel-bin shift (+/-2 bins)
+            if np.random.rand() < 0.40:
                 fsh = int(np.random.choice([-2, -1, 1, 2]))
-                mel[:valid] = freq_shift_mel(mel[:valid], fsh)
-            # 4) Gain/bias jitter + subtle Gaussian noise
-            mel[:valid] = np.clip(
-                mel[:valid] * float(np.random.uniform(0.90, 1.10)) + float(np.random.uniform(-0.15, 0.15)),
-                0.0, None,
+                mel[left_pad : left_pad + valid] = freq_shift_mel(mel[left_pad : left_pad + valid], fsh)
+
+            # 4) Mastering compression + loudness (+/-11 dB) + EQ tilt
+            if np.random.rand() < 0.80:
+                mel[left_pad : left_pad + valid] = mel_mastering_aug(mel[left_pad : left_pad + valid])
+
+            # 5) Musical breakdown dropout gap (0.5-1.6s attenuated/muted middle): forces global attention to hold tempo!
+            if valid > 500 and np.random.rand() < 0.20:
+                gw = int(np.random.randint(25, 80))
+                g0 = left_pad + int(np.random.randint(80, valid - gw - 80))
+                mel[g0 : g0 + gw] *= float(np.random.uniform(0.0, 0.25))
+
+            # 6) High-frequency trap/hyperpop hi-hat distractor (teaches BeatTCN to ignore 16th-note hats!)
+            if valid > 400 and np.random.rand() < 0.18:
+                hat_step = int(np.random.randint(5, 11))
+                hat_pos = np.arange(left_pad + int(np.random.randint(0, hat_step)), left_pad + valid, hat_step)
+                hat_gain = float(np.random.uniform(0.35, 1.10))
+                mel[hat_pos, 88:124] = np.clip(mel[hat_pos, 88:124] + hat_gain, 0.0, 12.0)
+
+            mel[left_pad : left_pad + valid] = np.clip(
+                mel[left_pad : left_pad + valid] + np.random.randn(valid, N_MELS).astype(np.float32) * 0.015,
+                0.0,
+                None,
             )
-            mel[:valid] += np.random.randn(valid, N_MELS).astype(np.float32) * 0.015
-            # 5) SpecAugment frequency mask
-            if np.random.rand() < 0.30:
-                w = int(np.random.randint(4, 12)); f0 = int(np.random.randint(0, N_MELS - w))
-                mel[:valid, f0:f0 + w] = 0.0
-        return torch.from_numpy(mel), torch.from_numpy(tgt), valid
+
+            # 7) SpecAugment frequency mask (25%)
+            if np.random.rand() < 0.25:
+                w = int(np.random.randint(4, 14))
+                f0 = int(np.random.randint(0, N_MELS - w))
+                mel[left_pad : left_pad + valid, f0 : f0 + w] = 0.0
+
+        return torch.from_numpy(mel), torch.from_numpy(tgt), left_pad, valid
 
 
-def unbiased_distill_loss(pred, tgt, valid):
-    """Strictly unbiased multi-term distillation loss.
-    Every term has unique minimum at pred == tgt (ZERO threshold bias shift!).
-    Downbeat channel gets 2.0x channel weight so shared backbone prioritizes meter/bars cleanly.
-    """
-    m = torch.zeros_like(pred[:, :, 0])
-    for bi, v in enumerate(valid):
-        m[bi, BORDER:max(int(v) - BORDER, BORDER + 1)] = 1.0
-    m = m.bool()
-    pb, pd = pred[:, :, 0][m], pred[:, :, 1][m]
-    tb, td = tgt[:, :, 0][m], tgt[:, :, 1][m]
+def focal_unbiased_distill_loss(pred, tgt, left_pad, valid):
+    B, T_len, _ = pred.shape
+    m_active = torch.zeros((B, T_len), dtype=torch.bool, device=pred.device)
+    m_pad = torch.zeros((B, T_len), dtype=torch.bool, device=pred.device)
+    for bi in range(B):
+        lp = int(left_pad[bi])
+        v = int(valid[bi])
+        s = min(T_len - 1, lp + BORDER)
+        e = min(T_len, max(s + 1, lp + v - BORDER))
+        m_active[bi, s:e] = True
+        if lp > 0:
+            m_pad[bi, :lp] = True
+        if lp + v + BORDER < T_len:
+            m_pad[bi, lp + v + BORDER :] = True
 
-    # 1) Exact calibrated soft-BCE (T=1)
-    bce_b = F.binary_cross_entropy_with_logits(pb, torch.sigmoid(tb))
-    bce_d = F.binary_cross_entropy_with_logits(pd, torch.sigmoid(td))
-    # 2) Temperature-softened KD (T=2) for dark knowledge (beat 1 vs beat 3 contrast)
-    T = 2.0
-    kd_b = (T * T) * F.binary_cross_entropy_with_logits(pb / T, torch.sigmoid(tb / T))
-    kd_d = (T * T) * F.binary_cross_entropy_with_logits(pd / T, torch.sigmoid(td / T))
-    # 3) Clamped logit SmoothL1 (sharp peak shape for parabolic sub-frame interpolation)
-    reg_b = F.smooth_l1_loss(pb, tb.clamp(-10.0, 10.0))
-    reg_d = F.smooth_l1_loss(pd, td.clamp(-10.0, 10.0))
+    pb, pd = pred[:, :, 0][m_active], pred[:, :, 1][m_active]
+    tb, td = tgt[:, :, 0][m_active], tgt[:, :, 1][m_active]
 
-    loss_b = bce_b + 0.5 * kd_b + 0.08 * reg_b
-    loss_d = bce_d + 0.5 * kd_d + 0.08 * reg_d
-    return loss_b + 2.0 * loss_d
+    qb, qd = torch.sigmoid(tb), torch.sigmoid(td)
+    sb, sd = torch.sigmoid(pb).detach(), torch.sigmoid(pd).detach()
+
+    wb = (sb - qb).abs() + 0.15
+    wd = (sd - qd).abs() + 0.15
+
+    bce_b = (wb * F.binary_cross_entropy_with_logits(pb, qb, reduction="none")).mean()
+    bce_d = (wd * F.binary_cross_entropy_with_logits(pd, qd, reduction="none")).mean()
+
+    reg_b = F.smooth_l1_loss(pb, tb.clamp(-11.0, 11.0))
+    reg_d = F.smooth_l1_loss(pd, td.clamp(-11.0, 11.0))
+    consist = F.relu(pd - pb).pow(2).mean()
+
+    loss = (bce_b + 0.10 * reg_b) + 2.2 * (bce_d + 0.10 * reg_d) + 0.05 * consist
+
+    if m_pad.any():
+        pad_b = pred[:, :, 0][m_pad]
+        pad_d = pred[:, :, 1][m_pad]
+        loss = loss + 0.10 * (
+            F.binary_cross_entropy_with_logits(pad_b, torch.zeros_like(pad_b))
+            + F.binary_cross_entropy_with_logits(pad_d, torch.zeros_like(pad_d))
+        )
+    return loss
 
 
 def synth_groove(bpm, dur=24.0):
@@ -396,16 +729,119 @@ def synth_groove(bpm, dur=24.0):
     return (s / (np.abs(s).max() + 1e-6) * 0.9).astype(np.float32)
 
 
+def run_labeling(args, device, t_global):
+    from beat_this.preprocessing import LogMelSpect
+    from beat_this.inference import load_model
+
+    x_chk = (np.random.randn(SR * 20) * 0.3).astype(np.float32)
+    a_chk, b_chk = app_mel(x_chk), LogMelSpect()(torch.from_numpy(x_chk)).numpy()
+    if b_chk.shape[0] == N_MELS and b_chk.shape[1] != N_MELS:
+        b_chk = b_chk.T
+    assert float(np.abs(a_chk - b_chk[: len(a_chk)]).max()) < 0.05, "Mel mismatch"
+
+    files, used_ds, mp3_dir = prepare_fma_clean_shard(
+        args.work_dir, args.max_tracks, args.dataset, args.shard_idx, args.num_shards
+    )
+    teacher_names = ["final0", "final1"] if args.teacher == "ensemble" else [args.teacher]
+    print(f"[2/5] Shard {args.shard_idx}/{args.num_shards}: Labeling {len(files)} clips (fma_{used_ds}) with {teacher_names}...", flush=True)
+    teachers = [load_model(tn).to(device).eval() for tn in teacher_names]
+
+    items, t0, n_skip, n_beatless = [], time.time(), 0, 0
+    label_cap_min = args.max_minutes if args.mode == "label" else min(110.0, args.max_minutes * 0.36)
+    for idx_f, f in enumerate(files):
+        if (time.time() - t_global) / 60.0 > label_cap_min and len(items) >= 200:
+            print(f"[2/5] Labeling cap ({label_cap_min:.0f}m) reached at {len(items)} clips.", flush=True)
+            break
+        try:
+            x = load_mono22(f)[: int(32 * SR)]
+            if len(x) < int(10 * SR):
+                n_skip += 1; continue
+            chunk, valid = chunkify(app_mel(x))
+            inp_t = torch.from_numpy(chunk)[None].to(device)
+            with torch.no_grad():
+                b_sum = d_sum = None
+                for tm in teachers:
+                    o = tm(inp_t)
+                    b_cur, d_cur = o["beat"][0], o["downbeat"][0]
+                    b_sum = b_cur if b_sum is None else (b_sum + b_cur)
+                    d_sum = d_cur if d_sum is None else (d_sum + d_cur)
+                b_log = (b_sum / len(teachers)).cpu().numpy().astype(np.float16)
+                d_log = (d_sum / len(teachers)).cpu().numpy().astype(np.float16)
+            if not (np.isfinite(b_log).all() and np.isfinite(d_log).all()):
+                n_skip += 1; continue
+            n_bpk = int((b_log[:valid] > 0.0).sum())
+            if n_bpk < 10:
+                if n_beatless >= max(15, int(len(items) * 0.05)):
+                    n_skip += 1; continue
+                n_beatless += 1
+            items.append((encode_mel_u8(chunk[:valid]), b_log[:valid], d_log[:valid], int(valid)))
+            if len(items) % 100 == 0:
+                r = (time.time() - t0) / len(items)
+                print(f"  shard {args.shard_idx}: labeled {len(items)}/{len(files)} ({r:.2f} s/clip, beatless={n_beatless}, ETA {r*(len(files)-idx_f-1)/60:.1f}m)", flush=True)
+        except Exception:
+            n_skip += 1
+    del teachers
+    if device == "cuda":
+        torch.cuda.empty_cache()
+    shutil.rmtree(mp3_dir, ignore_errors=True)
+    gc.collect()
+    print(f"[2/5] Shard {args.shard_idx} done: {len(items)} clips (skip {n_skip}, beatless {n_beatless}, {(time.time()-t_global)/60:.1f}m)", flush=True)
+    return items, used_ds, "+".join(teacher_names)
+
+
+def eval_ort_session(sess, val_items):
+    bf1s, df1s, dps, drs = [], [], [], []
+    g_tot = g_30 = g_22 = tot_dp = tot_dt = 0
+    for mel_u8, b_h, d_h, valid in val_items:
+        v = min(int(valid), CHUNK)
+        xx = np.zeros((1, CHUNK, N_MELS), np.float32)
+        xx[0, :v] = decode_mel_u8(mel_u8[:v])
+        tb = np.full(CHUNK, -12.0, np.float32); tb[:v] = b_h[:v].astype(np.float32)
+        td = np.full(CHUNK, -12.0, np.float32); td[:v] = d_h[:v].astype(np.float32)
+        bi, di = sess.run(None, {"input_spectrogram": xx})
+        bi, di = bi[0], di[0]
+        bf1s.append(peak_prf(bi, tb, BORDER, v - BORDER)[2])
+        dp, dr, df1, np_d, nt_d = peak_prf(di, td, BORDER, v - BORDER)
+        df1s.append(df1); dps.append(dp); drs.append(dr); tot_dp += np_d; tot_dt += nt_d
+        tpk = pick_peaks(tb[BORDER : v - BORDER])
+        _, _, tok, _ = refine_tempo_and_phase(tpk)
+        if tok:
+            g_tot += 1
+            _, _, ok30, _ = refine_tempo_and_phase(pick_peaks(bi[BORDER : v - BORDER]))
+            g_30 += int(ok30)
+            m22 = np.zeros_like(xx)
+            n22 = min(1100, v)
+            m22[0, APP_LEFT_PAD : APP_LEFT_PAD + n22] = xx[0, :n22]
+            bi22, _ = sess.run(None, {"input_spectrogram": m22})
+            _, _, ok22, _ = refine_tempo_and_phase(pick_peaks(bi22[0, APP_LEFT_PAD + BORDER : APP_LEFT_PAD + n22 - BORDER]))
+            g_22 += int(ok22)
+    return {
+        "bf1": float(np.mean(bf1s)),
+        "df1": float(np.mean(df1s)),
+        "dp": float(np.mean(dps)),
+        "dr": float(np.mean(drs)),
+        "db_ratio": tot_dp / max(tot_dt, 1),
+        "g_tot": g_tot,
+        "g_30": g_30,
+        "g_22": g_22,
+        "score": 0.35 * float(np.mean(bf1s)) + 0.35 * float(np.mean(df1s)) + 0.15 * (g_30 / max(g_tot, 1)) + 0.15 * (g_22 / max(g_tot, 1)),
+    }
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--work-dir", default="/tmp/kt_beat")
+    ap.add_argument("--mode", default="all", choices=["label", "train", "all"])
+    ap.add_argument("--work-dir", default="/tmp/kt_beat_v5")
     ap.add_argument("--out-dir", default="out_beattcn")
+    ap.add_argument("--shard-dir", default="shards_beattcn")
+    ap.add_argument("--shard-idx", type=int, default=0)
+    ap.add_argument("--num-shards", type=int, default=1)
     ap.add_argument("--dataset", default="medium", choices=["medium", "small"])
-    ap.add_argument("--teacher", default="final0", choices=["final0", "small0"])
-    ap.add_argument("--max-tracks", type=int, default=2200)
-    ap.add_argument("--epochs", type=int, default=35)
+    ap.add_argument("--teacher", default="ensemble", choices=["ensemble", "final0", "small0"])
+    ap.add_argument("--max-tracks", type=int, default=4000)
+    ap.add_argument("--epochs", type=int, default=38)
     ap.add_argument("--batch-size", type=int, default=12)
-    ap.add_argument("--max-minutes", type=float, default=305.0)
+    ap.add_argument("--max-minutes", type=float, default=315.0)
     args = ap.parse_args()
 
     t_global = time.time()
@@ -414,94 +850,123 @@ def main():
     if device == "cpu":
         torch.set_num_threads(max(1, os.cpu_count() or 4))
     os.makedirs(args.work_dir, exist_ok=True); os.makedirs(args.out_dir, exist_ok=True)
-    print(f"=== BeatTCN v3 | device={device} | cpus={os.cpu_count()} | free={shutil.disk_usage(args.work_dir).free/1e9:.1f} GB ===", flush=True)
+    print(f"=== BeatTCN v5 MAX | mode={args.mode} | device={device} | cpus={os.cpu_count()} | free={shutil.disk_usage(args.work_dir).free/1e9:.1f} GB ===", flush=True)
 
-    from beat_this.preprocessing import LogMelSpect
-    from beat_this.inference import load_model
-    x_chk = (np.random.randn(SR * 20) * 0.3).astype(np.float32)
-    a_chk, b_chk = app_mel(x_chk), LogMelSpect()(torch.from_numpy(x_chk)).numpy()
-    if b_chk.shape[0] == N_MELS and b_chk.shape[1] != N_MELS:
-        b_chk = b_chk.T
-    assert float(np.abs(a_chk - b_chk[:len(a_chk)]).max()) < 0.05, "Mel mismatch"
+    if args.mode == "label":
+        os.makedirs(args.shard_dir, exist_ok=True)
+        items, _, _ = run_labeling(args, device, t_global)
+        save_beat_shard(os.path.join(args.shard_dir, f"beattcn_shard_{args.shard_idx}.npz"), items)
+        return
 
-    files, used_ds = prepare_fma_clean(args.work_dir, args.max_tracks, args.dataset)
-    print(f"[2/5] Labeling {len(files)} clips (fma_{used_ds}) with Beat This! {args.teacher}...", flush=True)
-    teacher = load_model(args.teacher).to(device).eval()
-    items, t0, n_skip = [], time.time(), 0
-    label_cap_min = min(115.0, args.max_minutes * 0.38)
-    for idx_f, f in enumerate(files):
-        if (time.time() - t_global) / 60.0 > label_cap_min and len(items) >= 600:
-            print(f"[2/5] Labeling cap ({label_cap_min:.0f}m) reached at {len(items)} clips.", flush=True)
-            break
-        try:
-            x = load_mono22(f)[:int(32 * SR)]
-            if len(x) < int(10 * SR):
-                n_skip += 1; continue
-            chunk, valid = chunkify(app_mel(x))
-            with torch.no_grad():
-                o = teacher(torch.from_numpy(chunk)[None].to(device))
-            b_log = o["beat"][0].cpu().numpy().astype(np.float16)
-            d_log = o["downbeat"][0].cpu().numpy().astype(np.float16)
-            if not (np.isfinite(b_log).all() and np.isfinite(d_log).all()):
-                n_skip += 1; continue
-            items.append((chunk.astype(np.float16), b_log, d_log, int(valid)))
-            if len(items) % 150 == 0:
-                r = (time.time() - t0) / len(items)
-                print(f"  labeled {len(items)}/{len(files)} ({r:.2f} s/clip, ETA {r*(len(files)-idx_f-1)/60:.1f}m)", flush=True)
-        except Exception:
-            n_skip += 1
-    del teacher
-    shutil.rmtree(os.path.join(args.work_dir, "fma_clean_mp3"), ignore_errors=True)
-    print(f"[2/5] Teacher done: {len(items)} clips in RAM (skip {n_skip}, {(time.time()-t_global)/60:.1f}m elapsed)", flush=True)
+    if args.mode == "train":
+        shard_paths = sorted(glob.glob(os.path.join(args.shard_dir, "**", "*.npz"), recursive=True))
+        assert shard_paths, f"No .npz shards found in {args.shard_dir}"
+        items = load_beat_shards(shard_paths)
+        used_ds, teacher_label = f"{args.dataset} ({len(shard_paths)} shards)", args.teacher
+    else:
+        items, used_ds, teacher_label = run_labeling(args, device, t_global)
+
     assert len(items) >= 200
+    import onnx
+    import onnxruntime as ort
+    from onnxruntime.quantization import CalibrationDataReader, CalibrationMethod, QuantFormat, QuantType, quantize_static
 
     perm = np.random.default_rng(0).permutation(len(items))
-    n_val = min(180, max(80, int(len(items) * 0.10)))
+    n_val = min(220, max(80, int(len(items) * 0.08)))
     val_items = [items[i] for i in perm[:n_val]]
     train_items = [items[i] for i in perm[n_val:]]
-    dl_tr = torch.utils.data.DataLoader(InMemDistillSet(train_items, True), batch_size=args.batch_size, shuffle=True, num_workers=0)
+    dl_tr = torch.utils.data.DataLoader(InMemDistillSet(train_items, True), batch_size=args.batch_size, shuffle=True, num_workers=0, pin_memory=(device == "cuda"))
     dl_va = torch.utils.data.DataLoader(InMemDistillSet(val_items, False), batch_size=args.batch_size, num_workers=0)
 
-    student = BeatTCNv3().to(device)
-    print(f"[3/5] Train={len(train_items)} Val={len(val_items)} | BeatTCNv3 params={sum(p.numel() for p in student.parameters())/1e6:.2f}M", flush=True)
-    opt = torch.optim.AdamW(student.parameters(), lr=1.5e-3, weight_decay=3e-4)
-    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=1.5e-3, total_steps=len(dl_tr) * args.epochs, pct_start=0.12)
+    student = BeatTCNv5().to(device)
+    ema = ModelEMA(student, decay=0.995)
+    print(f"[3/5] Train={len(train_items)} Val={len(val_items)} | BeatTCNv5 params={sum(p.numel() for p in student.parameters())/1e6:.2f}M", flush=True)
+
+    opt = torch.optim.AdamW(student.parameters(), lr=1.2e-3, weight_decay=5e-4)
+    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=1.2e-3, total_steps=len(dl_tr) * args.epochs, pct_start=0.10)
+    use_amp = (device == "cuda")
+    scaler = torch.amp.GradScaler("cuda") if use_amp else None
 
     best_pt, best_score, ep_done = os.path.join(args.out_dir, "beattcn_best.pt"), -1.0, 0
+    hist = []
     for ep in range(args.epochs):
         elapsed = (time.time() - t_global) / 60.0
-        if ep >= 10 and elapsed >= args.max_minutes:
-            print(f"[3/5] Time budget ({elapsed:.1f}m) reached — exporting best checkpoint!", flush=True)
+        if ep >= 12 and elapsed >= args.max_minutes:
+            print(f"[3/5] Time budget ({elapsed:.1f}m) reached — exporting best EMA checkpoint!", flush=True)
             break
         t_ep = time.time(); student.train(); tr_l = 0.0
-        for mel, tgt, valid in dl_tr:
+        for mel, tgt, lp, valid in dl_tr:
             opt.zero_grad(set_to_none=True)
-            loss = unbiased_distill_loss(student(mel.to(device)), tgt.to(device), valid)
-            loss.backward(); torch.nn.utils.clip_grad_norm_(student.parameters(), 2.0)
-            opt.step(); sched.step(); tr_l += loss.item()
-        student.eval(); va_l = 0.0
+            mel_d, tgt_d = mel.to(device, non_blocking=use_amp), tgt.to(device, non_blocking=use_amp)
+            if use_amp:
+                with torch.amp.autocast("cuda"):
+                    loss = focal_unbiased_distill_loss(student(mel_d), tgt_d, lp, valid)
+                scaler.scale(loss).backward()
+                scaler.unscale_(opt)
+                torch.nn.utils.clip_grad_norm_(student.parameters(), 2.0)
+                scaler.step(opt); scaler.update()
+            else:
+                loss = focal_unbiased_distill_loss(student(mel_d), tgt_d, lp, valid)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(student.parameters(), 2.0)
+                opt.step()
+            sched.step()
+            ema.update(student)
+            tr_l += loss.item()
+
+        # Evaluate EMA model (after ep >= 5) or raw student early on
+        eval_net = ema.ema if ep >= 5 else student
+        eval_net.eval(); va_l = 0.0
         bf1s, df1s, d_precs, d_recs = [], [], [], []
+        grid_ok = grid_tot = 0
         with torch.no_grad():
-            for mel, tgt, valid in dl_va:
-                out = student(mel.to(device))
-                va_l += unbiased_distill_loss(out, tgt.to(device), valid).item()
+            for mel, tgt, lp, valid in dl_va:
+                mel_d, tgt_d = mel.to(device), tgt.to(device)
+                out = eval_net(mel_d)
+                va_l += focal_unbiased_distill_loss(out, tgt_d, lp, valid).item()
                 onp, tnp = out.cpu().numpy(), tgt.numpy()
                 for bi, vi in enumerate(valid):
-                    _, _, bf1, _, _ = peak_prf(onp[bi, :, 0], tnp[bi, :, 0], int(vi))
-                    dp, dr, df1, _, _ = peak_prf(onp[bi, :, 1], tnp[bi, :, 1], int(vi))
+                    vi = int(vi)
+                    _, _, bf1, _, _ = peak_prf(onp[bi, :, 0], tnp[bi, :, 0], BORDER, vi - BORDER)
+                    dp, dr, df1, _, _ = peak_prf(onp[bi, :, 1], tnp[bi, :, 1], BORDER, vi - BORDER)
                     bf1s.append(bf1); df1s.append(df1); d_precs.append(dp); d_recs.append(dr)
+                    tpk = pick_peaks(tnp[bi, BORDER : vi - BORDER, 0])
+                    _, _, tok, _ = refine_tempo_and_phase(tpk)
+                    if tok:
+                        grid_tot += 1
+                        _, _, pok, _ = refine_tempo_and_phase(pick_peaks(onp[bi, BORDER : vi - BORDER, 0]))
+                        grid_ok += int(pok)
+
         bf1, df1 = float(np.mean(bf1s)), float(np.mean(df1s))
         dp_m, dr_m = float(np.mean(d_precs)), float(np.mean(d_recs))
-        score = 0.50 * bf1 + 0.50 * df1; ep_done = ep + 1
+        gr = grid_ok / max(grid_tot, 1)
+        score = 0.40 * bf1 + 0.40 * df1 + 0.20 * gr
+        ep_done = ep + 1
+        hist.append((ep_done, tr_l / len(dl_tr), va_l / len(dl_va), bf1, df1, gr))
+        tag = "EMA" if ep >= 5 else "RAW"
         print(
-            f"  ep {ep_done:2d}/{args.epochs} | tr={tr_l/len(dl_tr):.4f} va={va_l/len(dl_va):.4f} | "
-            f"BeatF1={bf1:.3f} DownF1={df1:.3f} (P={dp_m:.2f} R={dr_m:.2f}) | {time.time()-t_ep:.0f}s tot={(time.time()-t_global)/60:.1f}m",
+            f"  ep {ep_done:2d}/{args.epochs} [{tag}] | tr={tr_l/len(dl_tr):.4f} va={va_l/len(dl_va):.4f} | "
+            f"BeatF1={bf1:.3f} DownF1={df1:.3f} (P={dp_m:.2f} R={dr_m:.2f}) GridPass={gr*100:.1f}% ({grid_ok}/{grid_tot}) | "
+            f"{time.time()-t_ep:.0f}s tot={(time.time()-t_global)/60:.1f}m",
             flush=True,
         )
         if score > best_score:
-            best_score = score; torch.save(student.state_dict(), best_pt)
+            best_score = score
+            torch.save(eval_net.state_dict(), best_pt)
 
-    print("[4/5] Fusing BN (2D+1D) & exporting ONNX (FP32 + INT8 QDQ)...", flush=True)
+    if hist:
+        arr = np.array(hist)
+        fig, ax = plt.subplots(1, 2, figsize=(11, 3.5))
+        ax[0].plot(arr[:, 0], arr[:, 1], label="train"); ax[0].plot(arr[:, 0], arr[:, 2], label="val")
+        ax[0].set_title("BeatTCN v5 MAX Loss"); ax[0].legend(); ax[0].grid(alpha=0.3)
+        ax[1].plot(arr[:, 0], arr[:, 3], label="Beat F1"); ax[1].plot(arr[:, 0], arr[:, 4], label="Down F1")
+        ax[1].plot(arr[:, 0], arr[:, 5], label="GridPass", ls="--")
+        ax[1].set_title("BeatTCN v5 MAX Val Metrics"); ax[1].legend(); ax[1].grid(alpha=0.3)
+        plt.tight_layout()
+        plt.savefig(os.path.join(args.out_dir, "beattcn_train.png"), dpi=120)
+        plt.close()
+
+    print("[4/5] Fusing BN & exporting ONNX (FP32 + Auto-Best QDQ INT8: MinMax vs Entropy)...", flush=True)
     student.load_state_dict(torch.load(best_pt, map_location="cpu"))
     exp_net = BeatTCNExport(student.fuse_for_export()).cpu().eval()
     fp32_path = os.path.join(args.out_dir, "beattcn_fp32.onnx")
@@ -515,29 +980,82 @@ def main():
     convs = [n.name for n in gm.graph.node if n.op_type == "Conv"]
     assert len(convs) >= 4 and not any(n.op_type == "BatchNormalization" for n in gm.graph.node)
 
+    excl_ops = {
+        "Abs", "ReduceSum", "Greater", "Cast", "Div", "Sub",
+        "Softmax", "LayerNormalization", "ReduceMean", "Pow", "Sqrt", "Resize",
+    }
+    nodes_to_exclude = [n.name for n in gm.graph.node if n.op_type in excl_ops]
+    nodes_to_exclude += [convs[0], convs[-1], convs[-2]]
+    for n in gm.graph.node:
+        if ("front" in n.name and n.op_type in ("Mul", "Concat", "Unsqueeze", "Clip", "Slice", "Relu")) or ("attn" in n.name and n.op_type in ("Add", "Mul")):
+            nodes_to_exclude.append(n.name)
+    nodes_to_exclude = sorted(set(nodes_to_exclude))
+
     class Calib(CalibrationDataReader):
-        def __init__(self, data_items, limit=160): self.data, self.i = data_items[:limit], 0
+        def __init__(self, data_items, limit=100):
+            self.samples = []
+            for idx_c, item in enumerate(data_items[:limit]):
+                v = min(int(item[3]), CHUNK)
+                m = np.zeros((CHUNK, N_MELS), np.float32)
+                m[:v] = decode_mel_u8(item[0][:v])
+                if idx_c % 3 == 1:
+                    m2 = np.zeros_like(m)
+                    n22 = min(1100, v)
+                    m2[APP_LEFT_PAD : APP_LEFT_PAD + n22] = m[:n22]
+                    m = m2
+                elif idx_c % 3 == 2:
+                    lin = np.expm1(np.clip(m, 0.0, 14.0))
+                    m = np.log1p(2.5 * np.power(np.maximum(lin, 0.0), 0.78)).astype(np.float32)
+                self.samples.append(m[None])
+            self.i = 0
+
         def get_next(self):
-            if self.i >= len(self.data): return None
-            m = self.data[self.i][0]; self.i += 1
-            return {"input_spectrogram": m.astype(np.float32)[None]}
-        def rewind(self): self.i = 0
+            if self.i >= len(self.samples):
+                return None
+            out = {"input_spectrogram": self.samples[self.i]}
+            self.i += 1
+            return out
 
-    quantize_static(
-        fp32_path, int8_path, Calib(train_items), quant_format=QuantFormat.QDQ,
-        per_channel=True, activation_type=QuantType.QInt8, weight_type=QuantType.QInt8,
-        calibrate_method=CalibrationMethod.MinMax, nodes_to_exclude=[convs[0], convs[-1]],
-    )
+        def rewind(self):
+            self.i = 0
 
-    print("[5/5] Evaluating INT8 vs FP32, speed, 4/4 grooves & silence/noise...", flush=True)
     so2 = ort.SessionOptions(); so2.intra_op_num_threads = 2; so2.inter_op_num_threads = 1
     so1 = ort.SessionOptions(); so1.intra_op_num_threads = 1; so1.inter_op_num_threads = 1
     s_fp = ort.InferenceSession(fp32_path, so2, providers=["CPUExecutionProvider"])
+    fp_res = eval_ort_session(s_fp, val_items)
+    print(f"  [FP32] BeatF1={fp_res['bf1']:.3f} DownF1={fp_res['df1']:.3f} Grid30={fp_res['g_30']}/{fp_res['g_tot']} Grid22={fp_res['g_22']}/{fp_res['g_tot']}", flush=True)
+
+    # Auto-Best QDQ INT8: try MinMax and Entropy (limit=72 to stay well under 16GB RAM) and pick winner!
+    best_q_method, best_q_res = None, None
+    for q_name, q_method, q_lim in [("MinMax", CalibrationMethod.MinMax, 110), ("Entropy", CalibrationMethod.Entropy, 72)]:
+        cand_path = os.path.join(args.work_dir, f"beattcn_int8_{q_name}.onnx")
+        try:
+            quantize_static(
+                fp32_path, cand_path, Calib(train_items, limit=q_lim), quant_format=QuantFormat.QDQ,
+                per_channel=True, activation_type=QuantType.QInt8, weight_type=QuantType.QInt8,
+                calibrate_method=q_method, nodes_to_exclude=nodes_to_exclude,
+            )
+            s_cand = ort.InferenceSession(cand_path, so2, providers=["CPUExecutionProvider"])
+            res = eval_ort_session(s_cand, val_items)
+            print(f"  [INT8-{q_name}] BeatF1={res['bf1']:.3f} DownF1={res['df1']:.3f} Grid30={res['g_30']}/{res['g_tot']} Grid22={res['g_22']}/{res['g_tot']} score={res['score']:.4f}", flush=True)
+            if best_q_res is None or res["score"] > best_q_res["score"]:
+                best_q_method, best_q_res = q_name, res
+                shutil.copy2(cand_path, int8_path)
+            del s_cand
+            gc.collect()
+        except Exception as e:
+            print(f"  [INT8-{q_name}] skipped ({e})", flush=True)
+
+    assert best_q_res is not None, "INT8 quantization failed!"
+    print(f"[5/5] Selected INT8 method: {best_q_method} | Benchmarking speed & grooves...", flush=True)
+
     s_i8 = ort.InferenceSession(int8_path, so2, providers=["CPUExecutionProvider"])
     s_i8_1 = ort.InferenceSession(int8_path, so1, providers=["CPUExecutionProvider"])
     assert [o.name for o in s_i8.get_outputs()] == ["beat", "downbeat"]
 
-    x0 = val_items[0][0].astype(np.float32)[None]
+    x0 = np.zeros((1, CHUNK, N_MELS), np.float32)
+    v0 = min(int(val_items[0][3]), CHUNK)
+    x0[0, :v0] = decode_mel_u8(val_items[0][0][:v0])
     s_i8.run(None, {"input_spectrogram": x0}); s_i8_1.run(None, {"input_spectrogram": x0})
     t2, t1 = [], []
     for _ in range(25):
@@ -545,56 +1063,41 @@ def main():
         ts = time.perf_counter(); s_i8_1.run(None, {"input_spectrogram": x0}); t1.append(time.perf_counter() - ts)
     ms2, ms1 = float(np.median(t2) * 1000), float(np.median(t1) * 1000)
 
-    bf1_fp, df1_fp, bf1_i8, df1_i8, dp_i8, dr_i8, grid_drops = [], [], [], [], [], [], []
-    n_bpm = n_bpm_ok = tot_dp = tot_dt = 0
-    for mel_h, b_h, d_h, valid in val_items:
-        xx = mel_h.astype(np.float32)[None]
-        tb, td = b_h.astype(np.float32), d_h.astype(np.float32)
-        bf, df = s_fp.run(None, {"input_spectrogram": xx})
-        bi, di = s_i8.run(None, {"input_spectrogram": xx})
-        bf, df, bi, di = bf[0], df[0], bi[0], di[0]
-        bf1_fp.append(peak_prf(bf, tb, valid)[2]); df1_fp.append(peak_prf(df, td, valid)[2])
-        bf1_i8.append(peak_prf(bi, tb, valid)[2])
-        dp, dr, df1, np_d, nt_d = peak_prf(di, td, valid)
-        df1_i8.append(df1); dp_i8.append(dp); dr_i8.append(dr); tot_dp += np_d; tot_dt += nt_d
-        bpm_f, _ = bpm_of(bf[:valid]); bpm_i, _ = bpm_of(bi[:valid])
-        if bpm_f is not None and bpm_i is not None:
-            n_bpm += 1
-            if abs(bpm_f - bpm_i) <= 0.6:
-                n_bpm_ok += 1
-            grid_drops.append(1.0 - peaks_agree(pick_peaks(bf[:valid]), pick_peaks(bi[:valid])))
-
     groove_lines = []
-    for bpm in (95.0, 110.0, 120.0, 128.0, 140.0):
-        ch, v = chunkify(app_mel(synth_groove(bpm, 24.0)))
+    for bpm in (95.0, 110.0, 115.0, 128.0, 140.0):
+        mel_g = app_mel(synth_groove(bpm, 24.0))
+        ch = np.zeros((CHUNK, N_MELS), np.float32)
+        v = min(len(mel_g), CHUNK - APP_LEFT_PAD)
+        ch[APP_LEFT_PAD : APP_LEFT_PAD + v] = mel_g[:v]
         bo, do = s_i8.run(None, {"input_spectrogram": ch[None]})
-        bo, do = bo[0, :v], do[0, :v]
-        bpk = pick_peaks(bo); dpk = pick_peaks(do)
-        pb, nb = bpm_of(bo); res = grid_residual_ms(bpk, bpm)
+        bo = bo[0, APP_LEFT_PAD : APP_LEFT_PAD + v]
+        do = do[0, APP_LEFT_PAD : APP_LEFT_PAD + v]
+        bpk, dpk = pick_peaks(bo), pick_peaks(do)
+        pb, res_ms, ok, _ = refine_tempo_and_phase(bpk)
+        mod_db = downbeat_modal_interval(bpk, dpk)
         exp_d = int(round(24.0 * bpm / 240.0))
         groove_lines.append(
-            f"| {bpm:5.1f} | {str(pb):5s} | {nb:2d} | {len(dpk):2d} (exp ~{exp_d}) | {res:4.1f} ms | {bo.max():+5.2f} / {do.max():+5.2f} |"
+            f"| {bpm:5.1f} | {pb if pb else 0:5.1f} | {len(bpk):2d} | {len(dpk):2d} (~{exp_d}) | mod={mod_db} | {res_ms:4.1f} ms ({'OK' if ok else 'FAIL'}) |"
         )
-    # Silence check
+
     sil_ch, sil_v = chunkify(app_mel(np.zeros(int(SR * 20), np.float32)))
     sb, sd = s_i8.run(None, {"input_spectrogram": sil_ch[None]})
     sil_b, sil_d = len(pick_peaks(sb[0, :sil_v])), len(pick_peaks(sd[0, :sil_v]))
 
     int8_bytes = os.path.getsize(int8_path)
     int8_sha = hashlib.sha256(open(int8_path, "rb").read()).hexdigest()
-    db_ratio = tot_dp / max(tot_dt, 1)
     summary_md = (
-        f"## BeatTCN v3 (`beattcn_int8.onnx`)\n\n"
-        f"- **File:** `beattcn_int8.onnx` (`{int8_bytes:,}` bytes / `{int8_bytes/1e6:.2f} MB`, FP32: `{os.path.getsize(fp32_path)/1e6:.2f} MB`)\n"
+        f"## BeatTCN v5 MAX (`beattcn_int8.onnx`)\n\n"
+        f"- **File:** `beattcn_int8.onnx` (`{int8_bytes:,}` bytes / `{int8_bytes/1e6:.2f} MB`, FP32: `{os.path.getsize(fp32_path)/1e6:.2f} MB`, quant: `{best_q_method}`)\n"
         f"- **SHA-256:** `{int8_sha}`\n"
         f"- **CPU Speed (1500 frames):** `{ms2:.1f} ms` (2t) / `{ms1:.1f} ms` (1t)\n"
-        f"- **Val FP32 vs Teacher ({args.teacher}):** Beat F1 = `{np.mean(bf1_fp):.3f}`, Downbeat F1 = `{np.mean(df1_fp):.3f}`\n"
-        f"- **Val INT8 vs Teacher ({args.teacher}):** Beat F1 = `{np.mean(bf1_i8):.3f}`, Downbeat F1 = `{np.mean(df1_i8):.3f}` (P=`{np.mean(dp_i8):.3f}`, R=`{np.mean(dr_i8):.3f}`, count ratio=`{db_ratio:.2f}x`)\n"
-        f"- **FP32 vs INT8 BPM match (±0.6):** `{n_bpm_ok}/{n_bpm}` (grid drop: `{np.mean(grid_drops)*100 if grid_drops else 0:.2f}%`)\n"
+        f"- **Val FP32 vs Teacher ({teacher_label}):** Beat F1 = `{fp_res['bf1']:.3f}`, Downbeat F1 = `{fp_res['df1']:.3f}`\n"
+        f"- **Val INT8 vs Teacher:** Beat F1 = **`{best_q_res['bf1']:.3f}`**, Downbeat F1 = **`{best_q_res['df1']:.3f}`** (P=`{best_q_res['dp']:.3f}`, R=`{best_q_res['dr']:.3f}`, count ratio=`{best_q_res['db_ratio']:.2f}x`)\n"
+        f"- **Battle LSQ Grid Pass (28 ms gate):** 30s FP32=`{fp_res['g_30']}/{fp_res['g_tot']}` ({fp_res['g_30']/max(fp_res['g_tot'],1)*100:.1f}%), 30s INT8=`{best_q_res['g_30']}/{best_q_res['g_tot']}` ({best_q_res['g_30']/max(best_q_res['g_tot'],1)*100:.1f}%), 22s+6pad INT8=`{best_q_res['g_22']}/{best_q_res['g_tot']}` ({best_q_res['g_22']/max(best_q_res['g_tot'],1)*100:.1f}%)\n"
         f"- **Silence check (20s):** `{sil_b}` beats, `{sil_d}` downbeats\n"
         f"- **Dataset & Training:** `fma_{used_ds}`, train `{len(train_items)}`, val `{len(val_items)}`, epochs `{ep_done}/{args.epochs}`, total `{(time.time()-t_global)/60:.1f} min`\n\n"
-        f"### Synthetic 4/4 Groove Check (24s)\n"
-        f"| True BPM | Pred BPM | Beats | Downbeats | Res ms | max(b) / max(d) |\n|---:|---:|---:|---:|---:|---:|\n"
+        f"### Synthetic 4/4 Battle-Window Groove Check (24s + 6-frame left border)\n"
+        f"| True BPM | Pred BPM | Beats | Downbeats | dbInt | LSQ Grid |\n|---:|---:|---:|---:|---:|---:|\n"
         + "\n".join(groove_lines) + "\n"
     )
     with open(os.path.join(args.out_dir, "beattcn_summary.md"), "w", encoding="utf-8") as f:
