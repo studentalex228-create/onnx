@@ -1,10 +1,10 @@
-name: Train KittyTune Clean Models v3 (BeatTCN + VoxTCN)
+name: Train KittyTune Clean Models v5 MAX (Parallel Sharded BeatTCN + VoxTCN)
 
 on:
   workflow_dispatch:
     inputs:
       target:
-        description: "Which model(s) to train in parallel"
+        description: "Which model(s) to train (public repo: both; private free repo: run one by one to stay under 500MB temp shards)"
         type: choice
         default: both
         options:
@@ -12,116 +12,266 @@ on:
           - beattcn
           - voxtcn
       dataset:
-        description: "FMA dataset (medium = ~3x more clean music, auto-fallbacks to small if disk <27GB)"
+        description: "FMA dataset (medium = max clean CC BY/CC0 music, auto-fallbacks to small if disk <26GB)"
         type: choice
         default: medium
         options:
           - medium
           - small
       beattcn_tracks:
-        description: "Max clean CC BY / CC0 clips for BeatTCN (medium: up to 2200)"
+        description: "Total clean CC BY/CC0 tracks for BeatTCN v5 MAX across 4 parallel shards (medium: up to 4000)"
         type: string
-        default: "2200"
+        default: "4000"
+      beattcn_teacher:
+        description: "Beat This! MIT teacher (ensemble = final0+final1 averaged logits!)"
+        type: choice
+        default: ensemble
+        options:
+          - ensemble
+          - final0
       voxtcn_tracks:
-        description: "Max clean CC BY / CC0 clips for VoxTCN (medium: up to 1800)"
+        description: "Total clean CC BY/CC0 tracks for VoxTCN v5 MAX across 4 parallel shards (medium: up to 3600)"
         type: string
-        default: "1800"
+        default: "3600"
       beattcn_epochs:
-        description: "BeatTCN v3 epochs (auto-stops safely at 305 min)"
+        description: "BeatTCN v5 MAX epochs (Stage 2 gets full 315 min purely for training!)"
         type: string
-        default: "35"
+        default: "38"
       voxtcn_epochs:
-        description: "VoxTCN v3 epochs (auto-stops safely at 305 min)"
+        description: "VoxTCN v5 MAX epochs (Stage 2 gets full 315 min purely for training!)"
         type: string
-        default: "32"
+        default: "40"
+      use_librispeech:
+        description: "Include LibriSpeech dev-clean (CC BY 4.0) rap/spoken vocals in VoxTCN v5 MAX"
+        type: boolean
+        default: true
 
 jobs:
-  train-beattcn:
+  # ==================== BEATTCN v5 MAX: STAGE 1 (4x PARALLEL LABELING) ====================
+  label-beattcn:
     if: ${{ inputs.target == 'both' || inputs.target == 'beattcn' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 355
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
     steps:
-      - name: Free disk space (~30 GB for FMA-medium)
+      - name: Free disk space (~30+ GB for FMA-medium)
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost             /opt/hostedtoolcache/CodeQL /usr/share/swift /usr/local/.ghcup             /usr/local/share/chromium /usr/local/share/powershell /usr/share/miniconda
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost \
+            /opt/hostedtoolcache/CodeQL /usr/share/swift /usr/local/.ghcup \
+            /usr/local/share/chromium /usr/local/share/powershell /usr/share/miniconda /opt/az
           df -h
 
       - uses: actions/checkout@v4
-
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
-      - name: Install CPU PyTorch & dependencies
+      - name: Install CPU PyTorch & teacher deps
         run: |
           python -m pip install --upgrade pip
           pip install --no-cache-dir torch torchaudio --index-url https://download.pytorch.org/whl/cpu
-          pip install --no-cache-dir beat-this soxr onnx onnxruntime soundfile librosa pandas tqdm einops rotary-embedding-torch
+          pip install --no-cache-dir beat-this soxr soundfile librosa pandas scipy matplotlib einops rotary-embedding-torch
 
-      - name: Train & quantize BeatTCN v3
+      - name: Label BeatTCN shard ${{ matrix.shard }}/4 (2-teacher MIT ensemble)
         env:
           PYTHONUNBUFFERED: "1"
           OMP_NUM_THREADS: "4"
           MKL_NUM_THREADS: "4"
         run: |
-          python scripts/train_beattcn.py             --work-dir /tmp/kt_beat             --out-dir out_beattcn             --dataset "${{ inputs.dataset }}"             --teacher final0             --max-tracks "${{ inputs.beattcn_tracks }}"             --epochs "${{ inputs.beattcn_epochs }}"             --max-minutes 305
+          python scripts/train_beattcn.py \
+            --mode label \
+            --work-dir /tmp/kt_beat_v5 \
+            --shard-dir shards_beattcn \
+            --shard-idx ${{ matrix.shard }} \
+            --num-shards 4 \
+            --dataset "${{ inputs.dataset }}" \
+            --teacher "${{ inputs.beattcn_teacher }}" \
+            --max-tracks "${{ inputs.beattcn_tracks }}" \
+            --max-minutes 195
 
-      - name: Publish BeatTCN v3 summary
+      - name: Upload labeled BeatTCN shard ${{ matrix.shard }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: beattcn-v5-shard-${{ matrix.shard }}
+          path: shards_beattcn/beattcn_shard_${{ matrix.shard }}.npz
+          retention-days: 1
+          if-no-files-found: error
+
+  # ==================== BEATTCN v5 MAX: STAGE 2 (FULL 5.5H PURE TRAINING + EMA + AUTO-BEST INT8) ====================
+  train-beattcn:
+    needs: [label-beattcn]
+    if: ${{ inputs.target == 'both' || inputs.target == 'beattcn' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Download all 4 labeled BeatTCN shards
+        uses: actions/download-artifact@v4
+        with:
+          pattern: beattcn-v5-shard-*
+          path: shards_beattcn
+          merge-multiple: true
+
+      - name: Verify downloaded shards
+        run: ls -lh shards_beattcn/
+
+      - name: Install CPU PyTorch & ONNX deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
+          pip install --no-cache-dir onnx onnxruntime soundfile soxr pandas scipy matplotlib
+
+      - name: Train, EMA & Auto-Best INT8 BeatTCN v5 MAX
+        env:
+          PYTHONUNBUFFERED: "1"
+          OMP_NUM_THREADS: "4"
+          MKL_NUM_THREADS: "4"
+        run: |
+          python scripts/train_beattcn.py \
+            --mode train \
+            --work-dir /tmp/kt_beat_v5 \
+            --shard-dir shards_beattcn \
+            --out-dir out_beattcn \
+            --dataset "${{ inputs.dataset }}" \
+            --teacher "${{ inputs.beattcn_teacher }}" \
+            --epochs "${{ inputs.beattcn_epochs }}" \
+            --batch-size 12 \
+            --max-minutes 315
+
+      - name: Publish BeatTCN v5 MAX summary
         if: always()
         run: |
           if [ -f out_beattcn/beattcn_summary.md ]; then
             cat out_beattcn/beattcn_summary.md >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      - name: Upload BeatTCN v3 artifacts
+      - name: Upload BeatTCN v5 MAX artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: beattcn-v3-models
+          name: beattcn-v5-max-models
           path: out_beattcn/
           retention-days: 30
 
-  train-voxtcn:
+  # ==================== VOXTCN v5 MAX: STAGE 1 (4x PARALLEL DUAL-11S SCNET + FX SYNTH) ====================
+  label-voxtcn:
     if: ${{ inputs.target == 'both' || inputs.target == 'voxtcn' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 355
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
     steps:
-      - name: Free disk space (~30 GB for FMA-medium)
+      - name: Free disk space (~30+ GB for FMA-medium + LibriSpeech)
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost             /opt/hostedtoolcache/CodeQL /usr/share/swift /usr/local/.ghcup             /usr/local/share/chromium /usr/local/share/powershell /usr/share/miniconda
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost \
+            /opt/hostedtoolcache/CodeQL /usr/share/swift /usr/local/.ghcup \
+            /usr/local/share/chromium /usr/local/share/powershell /usr/share/miniconda /opt/az
           df -h
 
       - uses: actions/checkout@v4
-
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
 
-      - name: Install CPU PyTorch & dependencies
+      - name: Install SCNet & audio deps
         run: |
           python -m pip install --upgrade pip
           pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
-          pip install --no-cache-dir onnx onnxruntime soundfile librosa soxr pandas tqdm mirdata scikit-learn matplotlib
+          pip install --no-cache-dir onnxruntime soundfile librosa soxr pandas scipy mirdata scikit-learn matplotlib
 
-      - name: Train & quantize VoxTCN v3
+      - name: Label VoxTCN shard ${{ matrix.shard }}/4 (dual-11s SCNet + FX synth + hard negatives)
         env:
           PYTHONUNBUFFERED: "1"
           OMP_NUM_THREADS: "4"
           MKL_NUM_THREADS: "4"
         run: |
-          python scripts/train_voxtcn.py             --work-dir /tmp/kt_vox             --out-dir out_voxtcn             --dataset "${{ inputs.dataset }}"             --max-tracks "${{ inputs.voxtcn_tracks }}"             --epochs "${{ inputs.voxtcn_epochs }}"             --max-minutes 305
+          EXTRA_FLAGS=""
+          if [ "${{ inputs.use_librispeech }}" != "true" ]; then
+            EXTRA_FLAGS="--no-librispeech"
+          fi
+          python scripts/train_voxtcn.py \
+            --mode label \
+            --work-dir /tmp/kt_vox_v5 \
+            --shard-dir shards_voxtcn \
+            --shard-idx ${{ matrix.shard }} \
+            --num-shards 4 \
+            --dataset "${{ inputs.dataset }}" \
+            --max-tracks "${{ inputs.voxtcn_tracks }}" \
+            --max-minutes 195 \
+            $EXTRA_FLAGS
 
-      - name: Publish VoxTCN v3 summary
+      - name: Upload labeled VoxTCN shard ${{ matrix.shard }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: voxtcn-v5-shard-${{ matrix.shard }}
+          path: shards_voxtcn/voxtcn_shard_${{ matrix.shard }}.npz
+          retention-days: 1
+          if-no-files-found: error
+
+  # ==================== VOXTCN v5 MAX: STAGE 2 (FULL 5.5H PURE TRAINING + EMA + CALIB + AUTO-BEST INT8) ====================
+  train-voxtcn:
+    needs: [label-voxtcn]
+    if: ${{ inputs.target == 'both' || inputs.target == 'voxtcn' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Download all 4 labeled VoxTCN shards
+        uses: actions/download-artifact@v4
+        with:
+          pattern: voxtcn-v5-shard-*
+          path: shards_voxtcn
+          merge-multiple: true
+
+      - name: Verify downloaded shards
+        run: ls -lh shards_voxtcn/
+
+      - name: Install CPU PyTorch & ONNX deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
+          pip install --no-cache-dir onnx onnxruntime soundfile soxr pandas scipy scikit-learn matplotlib
+
+      - name: Train, EMA, Calibrate & Auto-Best INT8 VoxTCN v5 MAX
+        env:
+          PYTHONUNBUFFERED: "1"
+          OMP_NUM_THREADS: "4"
+          MKL_NUM_THREADS: "4"
+        run: |
+          python scripts/train_voxtcn.py \
+            --mode train \
+            --work-dir /tmp/kt_vox_v5 \
+            --shard-dir shards_voxtcn \
+            --out-dir out_voxtcn \
+            --dataset "${{ inputs.dataset }}" \
+            --epochs "${{ inputs.voxtcn_epochs }}" \
+            --batch-size 16 \
+            --max-minutes 315
+
+      - name: Publish VoxTCN v5 MAX summary
         if: always()
         run: |
           if [ -f out_voxtcn/voxtcn_summary.md ]; then
             cat out_voxtcn/voxtcn_summary.md >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      - name: Upload VoxTCN v3 artifacts
+      - name: Upload VoxTCN v5 MAX artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: voxtcn-v3-models
+          name: voxtcn-v5-max-models
           path: out_voxtcn/
           retention-days: 30
