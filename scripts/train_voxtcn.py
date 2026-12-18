@@ -1,20 +1,19 @@
 #!/usr/bin/env python3
-"""KittyTune VoxTCN v5 MAX — Parallel-Sharded Dual-11s SCNet + TriSpec2D Edge-Pad + AvgMaxSE + Time-Splice CutMix + Real-Val Calibration.
+"""KittyTune VoxTCN v6 ULTRA — 3x Overlap-Add SCNet + VocalSet/vocadito/LibriSpeech/RuLS + Harmonic TriSpec2D U-Net + 2x RoPE MHSA + 2-Phase Resume.
 
-Supports three execution modes:
-  --mode label : Extracts 1/N shard of genre-prioritized clean FMA CC BY/CC0, runs dual 11s SCNet windows
-                 (0.4s STFT edge trim + 3-pt median glitch filter), builds 1/N of modern-FX synthetic corpus
-                 (vocadito CC BY 4.0 + LibriSpeech CC BY 4.0 with double-track/chorus, saturation, megaphone,
-                 reverb, speed 0.78-1.25x, brickwall mix limiter + EXACT SCNet stem-ratio targets) + 100 hard
-                 negatives (synth leads, distorted guitar, brass/reed, arpeggios), saves compact shard (.npz).
-  --mode train : Loads all shards, trains VoxTCN v5 MAX (TriSpec2D + 32-frame input edge-replication +
-                 Grouped-AvgMaxSE TCN) with Time-Splice CutMix, edge-supervised dynamic-T batching,
-                 50/30/20 class balancing, EMA, post-training real-val (a,b) calibration folded into head,
-                 and Auto-Best QDQ INT8 selection (MinMax vs Entropy).
-  --mode all   : Single-process end-to-end (for Colab / Kaggle GPU).
+Modes:
+  --mode label   : Extracts 1/N shard of genre-prioritized clean FMA CC BY/CC0, runs 3 OVERLAPPING 11s
+                   SCNet windows (triangular overlap-add -> ~29.2s continuous targets per song), builds 1/N
+                   of clean CC BY/CC0/PD vocal corpus (VocalSet 1.1 + vocadito + LibriSpeech dev/test +
+                   Russian LibriSpeech RuLS) with modern pop/rap FX + exact SCNet stem-ratio targets +
+                   diverse hard negatives, saves compact shard (.npz).
+  --mode train   : Loads all shards, trains VoxTCNv6Ultra (supports --resume-ckpt and --save-ckpt-only for
+                   chained 10+ hour background CPU training on GitHub Actions), calibrates head (a,b) on real
+                   val, selects Auto-Best QDQ INT8 (MinMax vs Entropy), exports FP32 + INT8 ONNX.
+  --mode all     : Single-process end-to-end (for Colab / Kaggle GPU).
 
 ONNX Contract (100% drop-in compatible with KittyTune OnnxVocalTracker / Syvenu):
-  Input : mel [1, T, 128] float32 (dynamic T)
+  Input : mel [1, T, 128] float32 (dynamic T, works for ANY odd/even T up to 4000)
   Output: presence [1, T] float32 (FP32 Sigmoid baked in graph, calibrated for threshold 0.5)
 """
 import argparse
@@ -52,6 +51,7 @@ SEG_SAMP = 485100  # Exact SCNet static contract [1, 4, 2049, 476]
 MEL_U8_MAX = 11.475
 
 
+# Exact Beat This! & KittyTune mel filterbank (bit-exact with v3 & Kotlin frontend)
 def hz_to_mel_slaney(hz):
     f_sp = 200.0 / 3.0
     return hz / f_sp if hz < 1000.0 else 1000.0 / f_sp + math.log(hz / 1000.0) / (math.log(6.4) / 27.0)
@@ -112,7 +112,6 @@ def decode_mel_u8(mel_u8):
 
 
 def encode_tgt_u8(tgt_f32):
-    """Encodes targets in [0,1] as 0..250 (step 0.004) and masked (-1.0) as 255."""
     out = np.full(len(tgt_f32), 255, dtype=np.uint8)
     m = tgt_f32 >= 0.0
     out[m] = np.clip(np.round(tgt_f32[m] * 250.0), 0, 250).astype(np.uint8)
@@ -209,6 +208,57 @@ def vocal_share(mono44, sess):
     return raw10
 
 
+def overlap_add_scnet(x44, take_frames, sess):
+    """Runs 3 overlapping 11s SCNet windows across up to 30s audio with smooth triangular overlap-add!
+    Produces continuous, edge-artifact-free targets from ~0.4s to ~29.6s (zero middle gap!).
+    """
+    n_samp = len(x44)
+    if n_samp >= SEG_SAMP + int(16 * 44100):
+        # 3 overlapping windows covering [0..11], [9.5..20.5], [end-11..end]
+        st2 = max(0, n_samp - SEG_SAMP)
+        st1 = st2 // 2
+        starts = [0, st1, st2]
+    elif n_samp >= SEG_SAMP + int(6 * 44100):
+        starts = [0, max(0, n_samp - SEG_SAMP)]
+    else:
+        starts = [0]
+
+    acc = np.zeros(take_frames, np.float64)
+    wsum = np.zeros(take_frames, np.float64)
+    max_share = 0.0
+    trim10 = 4  # Trim 0.4s at very outer ends of each SCNet window
+
+    for wi, st in enumerate(starts):
+        seg = x44[st : st + SEG_SAMP]
+        share = vocal_share(seg, sess)
+        if share.size <= 2 * trim10 + 10:
+            continue
+        sh_c = share[trim10 : -trim10]
+        max_share = max(max_share, float(sh_c.max()))
+        st_sec = st / 44100.0 + trim10 / 10.0
+        dur_sec = len(sh_c) / 10.0
+        st_f = int(round(st_sec * FPS))
+        seg_f = min(int(round(dur_sec * FPS)), take_frames - st_f)
+        if seg_f <= 20:
+            continue
+        vals = np.interp(np.arange(seg_f) / FPS, np.arange(len(sh_c)) / 10.0, sh_c)
+        # Tapered weight (flat 1.0 in center, smooth linear ramp over first/last 50 frames = 1.0s)
+        w = np.ones(seg_f, np.float64)
+        ramp = min(50, seg_f // 4)
+        if ramp > 1:
+            if wi > 0:
+                w[:ramp] = np.linspace(0.05, 1.0, ramp)
+            if wi < len(starts) - 1:
+                w[-ramp:] = np.linspace(1.0, 0.05, ramp)
+        acc[st_f : st_f + seg_f] += vals * w
+        wsum[st_f : st_f + seg_f] += w
+
+    tgt = np.full(take_frames, -1.0, np.float32)
+    valid_m = wsum > 1e-6
+    tgt[valid_m] = (acc[valid_m] / wsum[valid_m]).astype(np.float32)
+    return tgt, max_share
+
+
 def exact_stem_ratio_target(voc44, bed44, n_frames_50hz):
     """Exact SCNet-calibrated target 1.45*v/(v+i) on 44.1kHz bins 16..420 from clean stems."""
     mix44 = voc44 + bed44
@@ -248,40 +298,17 @@ def _init_scnet_worker(scnet_path, threads):
     _WORKER_SESS = ort.InferenceSession(scnet_path, so, providers=["CPUExecutionProvider"])
 
 
-def _label_one_clip(args_tuple):
-    path, dual_window = args_tuple
+def _label_one_clip(path):
     try:
         x44 = load44(path)
         zone = min(len(x44), 30 * 44100)
         if zone < 44100 * 12:
             return None
-        mel_full = app_mel(soxr.resample(x44[:zone], 44100, SR))
+        x44 = x44[:zone]
+        mel_full = app_mel(soxr.resample(x44, 44100, SR))
         take = min(mel_full.shape[0], CHUNK)
-        tgt = np.full(take, -1.0, np.float32)
-
-        if dual_window and zone >= 44100 * 24:
-            starts = [int(1.5 * 44100), int(13.5 * 44100)]
-        else:
-            starts = [(zone - SEG_SAMP) // 2 if zone >= SEG_SAMP else 0]
-
-        max_share = 0.0
-        trim10 = 4
-        for st in starts:
-            seg = x44[st : st + SEG_SAMP]
-            share = vocal_share(seg, _WORKER_SESS)
-            if share.size <= 2 * trim10 + 10:
-                continue
-            share_clean = share[trim10 : -trim10]
-            max_share = max(max_share, float(share_clean.max()))
-            st_sec = st / 44100.0 + trim10 / 10.0
-            dur_sec = len(share_clean) / 10.0
-            st_f = int(round(st_sec * FPS))
-            seg_f = min(int(round(dur_sec * FPS)), take - st_f)
-            if seg_f > 20:
-                tgt[st_f : st_f + seg_f] = np.interp(
-                    np.arange(seg_f) / FPS, np.arange(len(share_clean)) / 10.0, share_clean
-                )
-        if (tgt >= 0).sum() < 150:
+        tgt, max_share = overlap_add_scnet(x44, take, _WORKER_SESS)
+        if (tgt >= 0).sum() < 200:
             return None
         mean_sh = float(tgt[tgt >= 0].mean())
         return (encode_mel_u8(mel_full[:take]), encode_tgt_u8(tgt), int(take), max_share, mean_sh, path)
@@ -290,7 +317,7 @@ def _label_one_clip(args_tuple):
 
 
 def download_file(url, dst):
-    subprocess.run(["wget", "-q", "--tries=5", "--timeout=45", "--retry-connrefused", url, "-O", dst], check=True)
+    subprocess.run(["wget", "-q", "--tries=5", "--timeout=60", "--retry-connrefused", url, "-O", dst], check=True)
 
 
 def prepare_fma_clean_shard(work_dir, max_tracks, dataset="medium", shard_idx=0, num_shards=1):
@@ -390,33 +417,27 @@ def prepare_fma_clean_shard(work_dir, max_tracks, dataset="medium", shard_idx=0,
 # ---------------- Modern Pop/Rap Vocal Production FX & Diverse Hard Negatives ----------------
 
 def apply_modern_vocal_fx(y44, rng):
-    """Full modern vocal chain: speed/pitch (0.78-1.25x), chorus/double-track, distortion, megaphone EQ, reverb."""
     out = y44.astype(np.float32)
-    # 1) Speed/pitch shift (slowed+reverb AND sped-up/hyperpop)
     if rng.random() < 0.70:
         rate = float(rng.uniform(0.78, 1.25))
         out = soxr.resample(out, 44100, int(round(44100 * rate))).astype(np.float32)
-    # 2) Pop/Rap double-track / chorus (detuned delayed copy -> S&M, Houdini, BABYLON)
     if rng.random() < 0.45 and len(out) > 4000:
-        d_samp = int(rng.integers(550, 1600))  # 12..36 ms
+        d_samp = int(rng.integers(550, 1600))
         detune = float(rng.uniform(0.992, 1.008))
         dbl = soxr.resample(out, 44100, int(round(44100 * detune))).astype(np.float32)
         L = min(len(out) - d_samp, len(dbl))
         if L > 0:
             out[d_samp : d_samp + L] += dbl[:L] * float(rng.uniform(0.35, 0.70))
-    # 3) Aggressive saturation / compression (rap/rock/hyperpop)
     if rng.random() < 0.65:
         drive = float(rng.uniform(1.8, 6.5))
         pk = float(np.abs(out).max()) + 1e-6
         out = np.tanh(out / pk * drive) / math.tanh(drive) * pk
-    # 4) Optional telephone / lo-fi megaphone bandpass (25% -> BABYLON / Poshlaya Molly style)
     if rng.random() < 0.25:
         fc = float(rng.uniform(900.0, 2200.0))
         r = float(rng.uniform(0.70, 0.88))
         w0 = 2.0 * math.pi * fc / 44100.0
         bp = lfilter([1.0 - r], [1.0, -2.0 * r * math.cos(w0), r * r], out).astype(np.float32)
         out = 0.35 * out + 0.65 * (bp / (float(np.abs(bp).max()) + 1e-6) * (float(np.abs(out).max()) + 1e-6))
-    # 5) Synthetic hall/plate reverb
     if rng.random() < 0.75:
         rt60 = float(rng.uniform(0.25, 1.8))
         ir_len = int(44100 * min(rt60, 1.4))
@@ -432,11 +453,11 @@ def apply_modern_vocal_fx(y44, rng):
 
 
 def synth_hard_negative_44(dur_s, rng):
-    """Diverse vocal-range non-vocal hard negatives: supersaw, distorted guitar, brass/reed, FM arpeggio."""
+    """5 vocal-range non-vocal hard negatives: supersaw, distorted guitar, brass/reed, FM arp, vocal-formant synth pad."""
     n = int(44100 * dur_s)
     t = np.arange(n, dtype=np.float32) / 44100.0
-    n_notes = int(rng.integers(10, 32))
-    base_hz = float(rng.uniform(160.0, 520.0))
+    n_notes = int(rng.integers(10, 34))
+    base_hz = float(rng.uniform(155.0, 520.0))
     scale_st = np.array([0, 2, 3, 5, 7, 8, 10, 12, 14, 15, 17], dtype=np.float32)
     note_hz = base_hz * (2.0 ** (rng.choice(scale_st, size=n_notes) / 12.0))
     edges = np.linspace(0, n, n_notes + 1, dtype=int)
@@ -457,23 +478,23 @@ def synth_hard_negative_44(dur_s, rng):
             e[-rel:] = np.linspace(1.0, 0.0, rel)
         env[a:b] = e
     f_t = lfilter([0.002], [1.0, -0.998], np.where(f_t > 0, f_t, base_hz)).astype(np.float32)
-    vib = 1.0 + float(rng.uniform(0.004, 0.028)) * np.sin(2.0 * np.pi * float(rng.uniform(4.2, 7.0)) * t)
+    vib = 1.0 + float(rng.uniform(0.004, 0.030)) * np.sin(2.0 * np.pi * float(rng.uniform(4.2, 7.2)) * t)
     phase = 2.0 * np.pi * np.cumsum(f_t * vib) / 44100.0
-    kind = int(rng.integers(0, 4))
+    kind = int(rng.integers(0, 5))
     if kind == 0:
-        # Detuned supersaw synth lead (ecstacy style)
         sig = sum(((phase * d) % (2.0 * np.pi)) / np.pi - 1.0 for d in (0.991, 0.997, 1.003, 1.009)) * 0.25
     elif kind == 1:
-        # Distorted electric guitar lead (power harmonics + heavy tanh overdrive)
         raw = np.sin(phase) + 0.55 * np.sin(2.0 * phase) + 0.35 * np.sin(3.0 * phase) + 0.2 * np.sin(5.0 * phase)
-        sig = np.tanh(raw * float(rng.uniform(4.0, 9.0)))
+        sig = np.tanh(raw * float(rng.uniform(4.0, 9.5)))
     elif kind == 2:
-        # Brass / sax formant reed swell (odd+even harmonics + resonant filter)
         sig = sum((1.0 / (h ** 0.7)) * np.sin(h * phase) for h in range(1, 8))
-    else:
-        # FM glassy bell/vocal-like synth arpeggio
+    elif kind == 3:
         mod = float(rng.uniform(1.8, 4.5)) * np.sin(phase * float(rng.choice([1.0, 2.0, 3.0])))
         sig = np.sin(phase + mod)
+    else:
+        # Rhythmic vocal-like formant saw pad (tricky synth pad!)
+        saw = ((phase % (2.0 * np.pi)) / np.pi - 1.0)
+        sig = saw * (0.5 + 0.5 * np.sin(2.0 * np.pi * float(rng.uniform(1.5, 4.0)) * t))
     sig = (sig * env).astype(np.float32)
     fc = float(rng.uniform(550.0, 2800.0))
     r = float(rng.uniform(0.86, 0.96))
@@ -486,17 +507,17 @@ def synth_hard_negative_44(dur_s, rng):
     return (sig / (float(np.abs(sig).max()) + 1e-6)).astype(np.float32)
 
 
-def build_synthetic_mixes_shard(work_dir, clean_beds, shard_idx=0, num_shards=1, use_librispeech=True):
-    """Builds 1/N shard of 100% CC BY 4.0 synthetic mixes + hard negatives (parallel across shards!)."""
+def build_synthetic_mixes_shard(work_dir, clean_beds, shard_idx=0, num_shards=1, use_vocalset=True, use_librispeech=True, use_ruls=True):
+    """Builds 1/N shard of 100% clean CC BY/CC0/PD vocal mixes (VocalSet + vocadito + LibriSpeech + RuLS) + hard negatives."""
     synth_items = []
     if not clean_beds:
         return synth_items
-    rng = np.random.default_rng(100 + shard_idx)
+    rng = np.random.default_rng(200 + shard_idx)
 
     bed_pool = []
-    for bp in clean_beds[:45]:
+    for bp in clean_beds[:50]:
         try:
-            b = load44(bp)[: 28 * 44100]
+            b = load44(bp)[: 24 * 44100]
             if len(b) >= 14 * 44100:
                 bed_pool.append((b / (float(np.abs(b).max()) + 1e-6)).astype(np.float32))
         except Exception:
@@ -506,7 +527,8 @@ def build_synthetic_mixes_shard(work_dir, clean_beds, shard_idx=0, num_shards=1,
 
     def make_mix_item(voc44_raw, bed44, v_gain, b_gain):
         voc_fx = apply_modern_vocal_fx(voc44_raw, rng)
-        mix_len = min(len(bed44), max(16 * 44100, min(26 * 44100, len(voc_fx) + 8 * 44100)))
+        # Keep synthetic mixes 16-22s (~800-1100 frames) for compact shards & battle-window parity!
+        mix_len = min(len(bed44), max(15 * 44100, min(22 * 44100, len(voc_fx) + 6 * 44100)))
         voc_buf = np.zeros(mix_len, np.float32)
         edge_mode = rng.random()
         if edge_mode < 0.32:
@@ -519,21 +541,69 @@ def build_synthetic_mixes_shard(work_dir, clean_beds, shard_idx=0, num_shards=1,
         voc_buf[st : st + len(seg)] = seg
         bed_buf = bed44[:mix_len] * b_gain
         mix = voc_buf + bed_buf
-        # 50% brickwall master limiter on mix (matches modern -6 LUFS tracks!)
         peak = float(np.abs(mix).max()) + 1e-6
         scale = 0.9 / peak
         mix_n, voc_n, bed_n = mix * scale, voc_buf * scale, bed_buf * scale
-        if rng.random() < 0.50:
-            lim = float(rng.uniform(1.8, 3.5))
+        if rng.random() < 0.55:
+            lim = float(rng.uniform(1.8, 3.8))
             mix_n = (np.tanh(mix_n * lim) / math.tanh(lim)).astype(np.float32)
         mel = app_mel(soxr.resample(mix_n, 44100, SR))
         take = min(len(mel), CHUNK)
         tgt = exact_stem_ratio_target(voc_n, bed_n, take)
         return (encode_mel_u8(mel[:take]), encode_tgt_u8(tgt), int(take), float(tgt.mean()), True)
 
-    # 1) vocadito (CC BY 4.0 — solo singing, ~80/shard = ~320 total across 4 shards)
+    # 1) VocalSet 1.1 (CC BY 4.0, Zenodo 1442513, 2.1 GB — 20 singers x 17 techniques: belt, vibrato, breathy, fry, spoken!)
+    n_vs = 0
+    target_vs = max(70, int(math.ceil(600.0 / num_shards)))
+    if use_vocalset:
+        vs_zip = os.path.join(work_dir, f"VocalSet11_s{shard_idx}.zip")
+        vs_dir = os.path.join(work_dir, f"vocalset_s{shard_idx}")
+        try:
+            os.makedirs(vs_dir, exist_ok=True)
+            print(f"[2/5] Shard {shard_idx}: Downloading VocalSet 1.1 (CC BY 4.0, 2.1 GB)...", flush=True)
+            download_file("https://zenodo.org/records/1442513/files/VocalSet11.zip?download=1", vs_zip)
+            with zipfile.ZipFile(vs_zip, "r") as zf:
+                wavs = sorted([m for m in zf.namelist() if m.lower().endswith(".wav") and "__MACOSX" not in m])
+                my_wavs = [m for idx_m, m in enumerate(wavs) if (idx_m % num_shards) == shard_idx]
+                rng.shuffle(my_wavs)
+                for m in my_wavs[: target_vs + 60]:
+                    base = f"{hashlib.md5(m.encode()).hexdigest()[:10]}_{os.path.basename(m)}"
+                    with zf.open(m) as sf_, open(os.path.join(vs_dir, base), "wb") as df_:
+                        shutil.copyfileobj(sf_, df_)
+            os.remove(vs_zip)
+            wav_paths = sorted(glob.glob(os.path.join(vs_dir, "*.wav")))
+            rng.shuffle(wav_paths)
+            for k, wp in enumerate(wav_paths[:target_vs]):
+                try:
+                    y, s = sf.read(wp, dtype="float32")
+                    if y.ndim > 1:
+                        y = y.mean(1)
+                    if len(y) < s * 2.0:
+                        continue
+                    y44 = y if s == 44100 else soxr.resample(np.asarray(y, np.float32), s, 44100)
+                    # Stitch 2 short vocal phrases with a realistic breath pause
+                    if len(y44) < 8 * 44100 and (k + 1) < len(wav_paths):
+                        y2, s2 = sf.read(wav_paths[k + 1], dtype="float32")
+                        if y2.ndim > 1:
+                            y2 = y2.mean(1)
+                        y2_44 = y2 if s2 == 44100 else soxr.resample(np.asarray(y2, np.float32), s2, 44100)
+                        y44 = np.concatenate([y44, np.zeros(int(44100 * rng.uniform(0.15, 0.7)), np.float32), y2_44])
+                    bed = bed_pool[k % len(bed_pool)]
+                    synth_items.append(make_mix_item(y44, bed, float(rng.uniform(0.22, 0.98)), float(rng.uniform(0.32, 0.88))))
+                    n_vs += 1
+                except Exception:
+                    pass
+            shutil.rmtree(vs_dir, ignore_errors=True)
+            print(f"[2/5] Shard {shard_idx}: Added {n_vs} SCNet-calibrated VocalSet 1.1 (CC BY 4.0) mixes", flush=True)
+        except Exception as e:
+            print(f"[2/5] Shard {shard_idx}: VocalSet skipped ({e})", flush=True)
+            shutil.rmtree(vs_dir, ignore_errors=True)
+            if os.path.exists(vs_zip):
+                os.remove(vs_zip)
+
+    # 2) vocadito (CC BY 4.0 — solo singing)
     n_voc = 0
-    per_voc = max(2, int(math.ceil(8.0 / num_shards)))
+    per_voc = max(1, int(math.ceil(6.0 / num_shards)))
     try:
         import mirdata
         voc_dir = os.path.join(work_dir, f"vocadito_s{shard_idx}")
@@ -550,25 +620,26 @@ def build_synthetic_mixes_shard(work_dir, clean_beds, shard_idx=0, num_shards=1,
                 synth_items.append(make_mix_item(y44, bed, float(rng.uniform(0.22, 0.98)), float(rng.uniform(0.32, 0.88))))
                 n_voc += 1
         shutil.rmtree(voc_dir, ignore_errors=True)
-        print(f"[2/5] Shard {shard_idx}: Added {n_voc} SCNet-calibrated vocadito (CC BY 4.0) singing mixes", flush=True)
+        print(f"[2/5] Shard {shard_idx}: Added {n_voc} SCNet-calibrated vocadito (CC BY 4.0) mixes", flush=True)
     except Exception as e:
-        print(f"[2/5] Shard {shard_idx}: vocadito skipped: {e}", flush=True)
+        print(f"[2/5] Shard {shard_idx}: vocadito skipped ({e})", flush=True)
 
-    # 2) LibriSpeech dev-clean (CC BY 4.0 — ~160/shard = ~640 total rap/spoken mixes across 4 shards)
+    # 3) LibriSpeech dev-clean + test-clean (CC BY 4.0 — English rap/spoken cadence)
     n_libri = 0
-    target_libri = max(120, int(math.ceil(640.0 / num_shards)))
+    target_libri = max(80, int(math.ceil(540.0 / num_shards)))
     if use_librispeech:
-        ls_tar = os.path.join(work_dir, f"dev-clean_s{shard_idx}.tar.gz")
+        ls_split = "dev-clean" if (shard_idx % 2 == 0) else "test-clean"
+        ls_tar = os.path.join(work_dir, f"{ls_split}_s{shard_idx}.tar.gz")
         ls_dir = os.path.join(work_dir, f"librispeech_s{shard_idx}")
         try:
             os.makedirs(ls_dir, exist_ok=True)
-            print(f"[2/5] Shard {shard_idx}: Downloading LibriSpeech dev-clean (CC BY 4.0, 337 MB)...", flush=True)
-            download_file("https://www.openslr.org/resources/12/dev-clean.tar.gz", ls_tar)
+            print(f"[2/5] Shard {shard_idx}: Downloading LibriSpeech {ls_split} (CC BY 4.0)...", flush=True)
+            download_file(f"https://www.openslr.org/resources/12/{ls_split}.tar.gz", ls_tar)
             with tarfile.open(ls_tar, "r:gz") as tf:
                 flacs = sorted([m for m in tf.getmembers() if m.name.endswith(".flac")], key=lambda m: m.name)
-                my_flacs = [m for idx_m, m in enumerate(flacs) if (idx_m % num_shards) == shard_idx]
+                my_flacs = [m for idx_m, m in enumerate(flacs) if (idx_m % max(1, num_shards // 2)) == (shard_idx // 2)]
                 rng.shuffle(my_flacs)
-                for m in my_flacs[: target_libri + 80]:
+                for m in my_flacs[: target_libri + 60]:
                     tf.extract(m, ls_dir)
             os.remove(ls_tar)
             flac_paths = sorted(glob.glob(os.path.join(ls_dir, "**", "*.flac"), recursive=True))
@@ -593,18 +664,66 @@ def build_synthetic_mixes_shard(work_dir, clean_beds, shard_idx=0, num_shards=1,
                 synth_items.append(make_mix_item(y44, bed, float(rng.uniform(0.24, 0.98)), float(rng.uniform(0.32, 0.90))))
                 n_libri += 1
             shutil.rmtree(ls_dir, ignore_errors=True)
-            print(f"[2/5] Shard {shard_idx}: Added {n_libri} SCNet-calibrated LibriSpeech (CC BY 4.0) spoken/rap mixes", flush=True)
+            print(f"[2/5] Shard {shard_idx}: Added {n_libri} SCNet-calibrated LibriSpeech {ls_split} (CC BY 4.0) mixes", flush=True)
         except Exception as e:
             print(f"[2/5] Shard {shard_idx}: LibriSpeech skipped ({e})", flush=True)
             shutil.rmtree(ls_dir, ignore_errors=True)
             if os.path.exists(ls_tar):
                 os.remove(ls_tar)
 
-    # 3) Diverse Hard Negatives (~100/shard = 400 total: synth leads, distorted guitar, brass/reed, arpeggios)
-    n_neg = max(80, int(math.ceil(400.0 / num_shards)))
+    # 4) Russian LibriSpeech (RuLS — Public Domain, OpenSLR #96, Russian spoken/rap cadence!)
+    n_ru = 0
+    target_ru = max(55, int(math.ceil(360.0 / num_shards)))
+    if use_ruls:
+        ru_tar = os.path.join(work_dir, f"ruls_s{shard_idx}.tar.gz")
+        ru_dir = os.path.join(work_dir, f"ruls_s{shard_idx}")
+        try:
+            free_gb = shutil.disk_usage(work_dir).free / (1024 ** 3)
+            if free_gb >= 15.0:
+                os.makedirs(ru_dir, exist_ok=True)
+                print(f"[2/5] Shard {shard_idx}: Downloading Russian LibriSpeech RuLS (Public Domain, 9.1 GB, free={free_gb:.1f} GB)...", flush=True)
+                download_file("https://www.openslr.org/resources/96/ruls_data.tar.gz", ru_tar)
+                with tarfile.open(ru_tar, "r:gz") as tf:
+                    wavs = sorted([m for m in tf.getmembers() if m.name.lower().endswith((".wav", ".flac"))], key=lambda m: m.name)
+                    my_wavs = [m for idx_m, m in enumerate(wavs) if (idx_m % num_shards) == shard_idx]
+                    rng.shuffle(my_wavs)
+                    for m in my_wavs[: target_ru + 50]:
+                        tf.extract(m, ru_dir)
+                os.remove(ru_tar)
+                ru_paths = sorted(glob.glob(os.path.join(ru_dir, "**", "*.wav"), recursive=True) + glob.glob(os.path.join(ru_dir, "**", "*.flac"), recursive=True))
+                rng.shuffle(ru_paths)
+                for k, fp in enumerate(ru_paths[:target_ru]):
+                    y, s = sf.read(fp, dtype="float32")
+                    if y.ndim > 1:
+                        y = y.mean(1)
+                    if len(y) < s * 2.5:
+                        continue
+                    y44 = soxr.resample(np.asarray(y, np.float32), s, 44100)
+                    if len(y44) < 8 * 44100 and (k + 1) < len(ru_paths):
+                        y2, s2 = sf.read(ru_paths[k + 1], dtype="float32")
+                        if y2.ndim > 1:
+                            y2 = y2.mean(1)
+                        y44 = np.concatenate([
+                            y44,
+                            np.zeros(int(44100 * rng.uniform(0.08, 0.45)), np.float32),
+                            soxr.resample(np.asarray(y2, np.float32), s2, 44100),
+                        ])
+                    bed = bed_pool[k % len(bed_pool)]
+                    synth_items.append(make_mix_item(y44, bed, float(rng.uniform(0.24, 0.98)), float(rng.uniform(0.32, 0.90))))
+                    n_ru += 1
+                shutil.rmtree(ru_dir, ignore_errors=True)
+                print(f"[2/5] Shard {shard_idx}: Added {n_ru} SCNet-calibrated Russian LibriSpeech (PD) mixes", flush=True)
+        except Exception as e:
+            print(f"[2/5] Shard {shard_idx}: RuLS skipped ({e})", flush=True)
+            shutil.rmtree(ru_dir, ignore_errors=True)
+            if os.path.exists(ru_tar):
+                os.remove(ru_tar)
+
+    # 5) Diverse Hard Negatives (~80/shard = 480 total: supersaw, guitar, brass, FM arp, formant pad)
+    n_neg = max(65, int(math.ceil(480.0 / num_shards)))
     for k in range(n_neg):
         bed = bed_pool[k % len(bed_pool)]
-        dur_s = min(22.0, len(bed) / 44100.0)
+        dur_s = min(20.0, len(bed) / 44100.0)
         L = int(44100 * dur_s)
         lead = synth_hard_negative_44(dur_s, rng)[:L]
         mix = bed[:L] * float(rng.uniform(0.45, 0.85)) + lead * float(rng.uniform(0.25, 0.85))
@@ -613,23 +732,27 @@ def build_synthetic_mixes_shard(work_dir, clean_beds, shard_idx=0, num_shards=1,
         take = min(len(mel), CHUNK)
         tgt_u8 = np.zeros(take, dtype=np.uint8)
         synth_items.append((encode_mel_u8(mel[:take]), tgt_u8, int(take), 0.0, True))
-    print(f"[2/5] Shard {shard_idx}: Added {n_neg} diverse hard negatives (synth/guitar/brass/arp, tgt=0.0)", flush=True)
+    print(f"[2/5] Shard {shard_idx}: Added {n_neg} diverse hard negatives (tgt=0.0)", flush=True)
     del bed_pool
     gc.collect()
     return synth_items
 
 
-# ---------------- VoxTCN v5 MAX Architecture ----------------
+# ---------------- VoxTCN v6 ULTRA Architecture (Harmonic TriSpec2D + Dynamic-T U-Net + 2x RoPE MHSA) ----------------
 
-class TriSpec2D(nn.Module):
-    """3-ch spectral frontend [raw, active-centered, positive flux] + 32-frame input edge-replication."""
-    def __init__(self, out_c=224, c1=16, c2=24, c3=32, edge_pad_t=32):
+class HarmonicTriSpec2D(nn.Module):
+    """3-ch spectral frontend [raw, active-centered, positive flux] + parallel (3,3)+(3,7) harmonic-comb filters + 32-frame edge pad."""
+    def __init__(self, out_c=128, c1=16, c2=24, c3=32, edge_pad_t=32):
         super().__init__()
         self.edge_pad_t = edge_pad_t
         self.c1 = nn.Conv2d(3, c1, kernel_size=(3, 3), stride=(1, 2), padding=(1, 1), bias=False)
         self.n1 = nn.BatchNorm2d(c1)
-        self.c2 = nn.Conv2d(c1, c2, kernel_size=(3, 3), stride=(1, 2), padding=(1, 1), bias=False)
-        self.n2 = nn.BatchNorm2d(c2)
+        c2a = c2 // 2
+        c2b = c2 - c2a
+        self.c2a = nn.Conv2d(c1, c2a, kernel_size=(3, 3), stride=(1, 2), padding=(1, 1), bias=False)
+        self.n2a = nn.BatchNorm2d(c2a)
+        self.c2b = nn.Conv2d(c1, c2b, kernel_size=(3, 7), stride=(1, 2), padding=(1, 3), bias=False)
+        self.n2b = nn.BatchNorm2d(c2b)
         self.c3 = nn.Conv2d(c2, c3, kernel_size=(3, 3), stride=(1, 2), padding=(1, 1), bias=False)
         self.n3 = nn.BatchNorm2d(c3)
         self.pool = nn.MaxPool2d(kernel_size=(1, 2), stride=(1, 2))
@@ -644,21 +767,44 @@ class TriSpec2D(nn.Module):
         x_rel = (x - x_mean) * active
         x_prev = torch.cat([x[:, :1, :], x[:, :-1, :]], dim=1)
         x_flux = F.relu(x - x_prev) * active
-        h = torch.stack([x, x_rel, x_flux], dim=1)  # [B, 3, T, 128]
+        h = torch.stack([x, x_rel, x_flux], dim=1)
         if self.edge_pad_t > 0:
             p = self.edge_pad_t
             h = torch.cat([h[:, :, :1, :].repeat(1, 1, p, 1), h, h[:, :, -1:, :].repeat(1, 1, p, 1)], dim=2)
         h = F.relu(self.n1(self.c1(h)))
-        h = F.relu(self.n2(self.c2(h)))
+        h = torch.cat([F.relu(self.n2a(self.c2a(h))), F.relu(self.n2b(self.c2b(h)))], dim=1)
         h = self.pool(F.relu(self.n3(self.c3(h))))
         h = h.permute(0, 1, 3, 2).reshape(x.shape[0], self.flat_c, -1)
         return F.relu(self.proj_n(self.proj_c(h)))
 
     def fuse(self):
         self.c1 = nn.utils.fuse_conv_bn_eval(self.c1, self.n1); self.n1 = nn.Identity()
-        self.c2 = nn.utils.fuse_conv_bn_eval(self.c2, self.n2); self.n2 = nn.Identity()
+        self.c2a = nn.utils.fuse_conv_bn_eval(self.c2a, self.n2a); self.n2a = nn.Identity()
+        self.c2b = nn.utils.fuse_conv_bn_eval(self.c2b, self.n2b); self.n2b = nn.Identity()
         self.c3 = nn.utils.fuse_conv_bn_eval(self.c3, self.n3); self.n3 = nn.Identity()
         self.proj_c = nn.utils.fuse_conv_bn_eval(self.proj_c, self.proj_n); self.proj_n = nn.Identity()
+
+
+class GroupedTCNBlock(nn.Module):
+    def __init__(self, c, dil, groups=8, drop=0.15):
+        super().__init__()
+        self.c1 = nn.Conv1d(c, c, 3, padding=dil, dilation=dil, groups=groups, bias=False)
+        self.p1 = nn.Conv1d(c, c, 1, bias=False)
+        self.n1 = nn.BatchNorm1d(c)
+        self.dp = nn.Dropout(drop)
+        self.c2 = nn.Conv1d(c, c, 3, padding=dil, dilation=dil, groups=groups, bias=False)
+        self.p2 = nn.Conv1d(c, c, 1, bias=False)
+        self.n2 = nn.BatchNorm1d(c)
+
+    def forward(self, x):
+        h = F.relu(self.n1(self.p1(self.c1(x))))
+        h = self.n2(self.p2(self.c2(self.dp(h))))
+        return F.relu(x + h)
+
+    def fuse(self):
+        self.p1 = nn.utils.fuse_conv_bn_eval(self.p1, self.n1); self.n1 = nn.Identity()
+        self.p2 = nn.utils.fuse_conv_bn_eval(self.p2, self.n2); self.n2 = nn.Identity()
+        self.dp = nn.Identity()
 
 
 class AvgMaxSE1d(nn.Module):
@@ -673,8 +819,8 @@ class AvgMaxSE1d(nn.Module):
         return x * torch.sigmoid(self.fc2(F.relu(self.fc1(torch.cat([s_avg, s_max], dim=1)))))
 
 
-class VoxBlockV5(nn.Module):
-    def __init__(self, c, dil, groups=16, drop=0.15):
+class VoxSEBlock(nn.Module):
+    def __init__(self, c, dil, groups=12, drop=0.15):
         super().__init__()
         self.c1 = nn.Conv1d(c, c, 3, padding=dil, dilation=dil, groups=groups, bias=False)
         self.p1 = nn.Conv1d(c, c, 1, bias=False)
@@ -696,19 +842,96 @@ class VoxBlockV5(nn.Module):
         self.dp = nn.Identity()
 
 
-class VoxTCNv5(nn.Module):
-    def __init__(self, width=224, drop=0.15, edge_pad_t=32):
+class RoPEAttnBlock(nn.Module):
+    """Dynamic-T RoPE Global MHSA at T/4 (supports any T up to 4000 frames cleanly in ONNX opset 17)."""
+    def __init__(self, d=192, heads=6, max_len=1024, ffn_mult=2, drop=0.15):
         super().__init__()
-        self.edge_pad_t = edge_pad_t
-        self.front = TriSpec2D(out_c=width, c1=16, c2=24, c3=32, edge_pad_t=edge_pad_t)
-        self.blocks = nn.ModuleList([VoxBlockV5(width, d, groups=16, drop=drop) for d in (1, 2, 4, 8, 16, 32, 16, 4)])
-        self.head = nn.Conv1d(width, 1, 1)
+        self.d = d; self.heads = heads; self.hd = d // heads
+        assert self.hd % 2 == 0
+        self.scale = float(self.hd ** -0.5)
+        self.pos = nn.Conv1d(d, d, 7, padding=3, groups=d)
+        self.ln1 = nn.LayerNorm(d)
+        self.qkv = nn.Linear(d, 3 * d)
+        self.proj = nn.Linear(d, d)
+        self.dp = nn.Dropout(drop)
+        self.ln2 = nn.LayerNorm(d)
+        self.ff1 = nn.Linear(d, d * ffn_mult)
+        self.ff2 = nn.Linear(d * ffn_mult, d)
+        inv_freq = 1.0 / (10000.0 ** (torch.arange(0, self.hd, 2, dtype=torch.float32) / self.hd))
+        t = torch.arange(max_len, dtype=torch.float32)
+        freqs = torch.outer(t, inv_freq)
+        emb = torch.cat([freqs, freqs], dim=-1)
+        self.register_buffer("rope_cos", emb.cos()[None, None, :, :], persistent=True)
+        self.register_buffer("rope_sin", emb.sin()[None, None, :, :], persistent=True)
+
+    def _apply_rope(self, x, L):
+        cos = self.rope_cos[:, :, :L, :]
+        sin = self.rope_sin[:, :, :L, :]
+        half = self.hd // 2
+        rot = torch.cat([-x[..., half:], x[..., :half]], dim=-1)
+        return x * cos + rot * sin
 
     def forward(self, x):
-        h = self.front(x)
-        for b in self.blocks:
-            h = b(h)
-        out = self.head(h)
+        x = x + self.pos(x)
+        xt = x.transpose(1, 2)
+        h = self.ln1(xt)
+        B, L, D = h.shape
+        qkv = self.qkv(h).reshape(B, L, 3, self.heads, self.hd).permute(2, 0, 3, 1, 4)
+        q, k, v = self._apply_rope(qkv[0], L), self._apply_rope(qkv[1], L), qkv[2]
+        att = torch.softmax(torch.matmul(q, k.transpose(-2, -1)) * self.scale, dim=-1)
+        out = torch.matmul(self.dp(att), v).transpose(1, 2).reshape(B, L, D)
+        xt = xt + self.dp(self.proj(out))
+        xt = xt + self.dp(self.ff2(F.relu(self.ff1(self.ln2(xt)))))
+        return xt.transpose(1, 2)
+
+    def fuse(self):
+        self.dp = nn.Identity()
+
+
+class VoxTCNv6Ultra(nn.Module):
+    """Dynamic-T Harmonic U-Net (T -> T/2 -> T/4 -> T/2 -> T) + 2x RoPE Global Attention + AvgMaxSE."""
+    def __init__(self, c_hi=128, c_mid=192, c_bot=192, drop=0.15, edge_pad_t=32):
+        super().__init__()
+        self.edge_pad_t = edge_pad_t
+        self.front = HarmonicTriSpec2D(out_c=c_hi, c1=16, c2=24, c3=32, edge_pad_t=edge_pad_t)
+        self.enc_hi = nn.ModuleList([GroupedTCNBlock(c_hi, d, groups=8, drop=drop) for d in (1, 2)])
+        self.down1 = nn.Conv1d(c_hi, c_mid, 3, stride=2, padding=1, bias=False)
+        self.down1_n = nn.BatchNorm1d(c_mid)
+        self.enc_mid = nn.ModuleList([VoxSEBlock(c_mid, d, groups=12, drop=drop) for d in (1, 2, 4, 8)])
+        self.down2 = nn.Conv1d(c_mid, c_bot, 3, stride=2, padding=1, bias=False)
+        self.down2_n = nn.BatchNorm1d(c_bot)
+        self.bot_tcn = nn.ModuleList([VoxSEBlock(c_bot, d, groups=12, drop=drop) for d in (1, 4)])
+        self.attn = nn.ModuleList([RoPEAttnBlock(c_bot, heads=6, max_len=1024, ffn_mult=2, drop=drop) for _ in range(2)])
+        self.up2_proj = nn.Conv1d(c_bot, c_mid, 1, bias=False)
+        self.up2_n = nn.BatchNorm1d(c_mid)
+        self.dec_mid = nn.ModuleList([VoxSEBlock(c_mid, d, groups=12, drop=drop) for d in (1, 2)])
+        self.up1_proj = nn.Conv1d(c_mid, c_hi, 1, bias=False)
+        self.up1_n = nn.BatchNorm1d(c_hi)
+        self.dec_hi = nn.ModuleList([GroupedTCNBlock(c_hi, d, groups=8, drop=drop) for d in (1, 2)])
+        self.head = nn.Conv1d(c_hi, 1, 1)
+
+    def forward(self, x):
+        h1 = self.front(x)  # [B, 128, T + 2p]
+        for b in self.enc_hi:
+            h1 = b(h1)
+        h2 = F.relu(self.down1_n(self.down1(h1)))  # ceil(L1/2)
+        for b in self.enc_mid:
+            h2 = b(h2)
+        g = F.relu(self.down2_n(self.down2(h2)))  # ceil(L2/2)
+        for b in self.bot_tcn:
+            g = b(g)
+        for a in self.attn:
+            g = a(g)
+        # Constant scale_factor=2.0 + dynamic slice [:L] -> 100% safe dynamic-T ONNX opset 17 for odd & even T!
+        u2 = F.interpolate(F.relu(self.up2_n(self.up2_proj(g))), scale_factor=2.0, mode="linear", align_corners=False)
+        h2 = h2 + u2[:, :, : h2.shape[-1]]
+        for b in self.dec_mid:
+            h2 = b(h2)
+        u1 = F.interpolate(F.relu(self.up1_n(self.up1_proj(h2))), scale_factor=2.0, mode="linear", align_corners=False)
+        h1 = h1 + u1[:, :, : h1.shape[-1]]
+        for b in self.dec_hi:
+            h1 = b(h1)
+        out = self.head(h1)
         if self.edge_pad_t > 0:
             p = self.edge_pad_t
             out = out[:, :, p:-p]
@@ -717,8 +940,14 @@ class VoxTCNv5(nn.Module):
     def fuse_for_export(self):
         m = copy.deepcopy(self).cpu().eval()
         m.front.fuse()
-        for b in m.blocks:
+        for b in list(m.enc_hi) + list(m.enc_mid) + list(m.bot_tcn) + list(m.dec_mid) + list(m.dec_hi):
             b.fuse()
+        for a in m.attn:
+            a.fuse()
+        m.down1 = nn.utils.fuse_conv_bn_eval(m.down1, m.down1_n); m.down1_n = nn.Identity()
+        m.down2 = nn.utils.fuse_conv_bn_eval(m.down2, m.down2_n); m.down2_n = nn.Identity()
+        m.up2_proj = nn.utils.fuse_conv_bn_eval(m.up2_proj, m.up2_n); m.up2_n = nn.Identity()
+        m.up1_proj = nn.utils.fuse_conv_bn_eval(m.up1_proj, m.up1_n); m.up1_n = nn.Identity()
         return m
 
 
@@ -732,7 +961,7 @@ class VoxExport(nn.Module):
 
 
 class ModelEMA:
-    def __init__(self, model, decay=0.995):
+    def __init__(self, model, decay=0.996):
         self.ema = copy.deepcopy(model).eval()
         self.decay = decay
         for p in self.ema.parameters():
@@ -765,13 +994,13 @@ def freq_shift_mel(mel, shift):
 
 def mel_mastering_aug(mel_active):
     lin = np.expm1(np.clip(mel_active, 0.0, 14.0))
-    gamma = float(np.random.uniform(0.65, 1.15))
-    gain = float(np.exp(np.random.uniform(math.log(0.25), math.log(3.8))))
+    gamma = float(np.random.uniform(0.64, 1.15))
+    gain = float(np.exp(np.random.uniform(math.log(0.24), math.log(4.0))))
     out = np.log1p(gain * np.power(np.maximum(lin, 0.0), gamma)).astype(np.float32)
     if np.random.rand() < 0.50:
         tilt = np.linspace(
-            float(np.random.uniform(-0.40, 0.40)),
-            float(np.random.uniform(-0.40, 0.40)),
+            float(np.random.uniform(-0.42, 0.42)),
+            float(np.random.uniform(-0.42, 0.42)),
             N_MELS,
             dtype=np.float32,
         )
@@ -814,7 +1043,6 @@ class InMemVoxSet(torch.utils.data.Dataset):
 
 
 def multi_len_cutmix_collate(batch):
-    """Edge-supervised dynamic-T batching + Time-Splice CutMix (sharpens vocal onset/offset boundaries!)."""
     batch_T = int(np.random.choice([500, 650, 800, 1000, 1150]))
     mels, tgts = [], []
     for mel, tgt in batch:
@@ -842,16 +1070,14 @@ def multi_len_cutmix_collate(batch):
             m_out[:L] = mel; t_out[:L] = tgt
             mels.append(m_out); tgts.append(t_out)
 
-    # Time-Splice CutMix on 25% of batch pairs -> creates instant vocal<->instrumental boundaries!
     B = len(mels)
     if B >= 2:
         for i in range(B):
-            if np.random.rand() < 0.25:
+            if np.random.rand() < 0.28:
                 j = (i + int(np.random.randint(1, B))) % B
                 seam = int(np.random.randint(batch_T // 4, 3 * batch_T // 4))
                 mels[i][seam:] = mels[j][seam:]
                 tgts[i][seam:] = tgts[j][seam:]
-                # Mask 3 frames right on the artificial splice seam
                 tgts[i][max(0, seam - 1) : min(batch_T, seam + 2)] = -1.0
 
     return torch.from_numpy(np.stack(mels)), torch.from_numpy(np.stack(tgts))
@@ -869,7 +1095,7 @@ def val_collate(batch):
     return torch.from_numpy(np.stack(mels)), torch.from_numpy(np.stack(tgts))
 
 
-def vox_v5_loss(pred, tgt):
+def vox_v6_loss(pred, tgt):
     logits = pred.squeeze(-1)
     m = tgt >= 0
     if m.sum() == 0:
@@ -889,7 +1115,6 @@ def vox_v5_loss(pred, tgt):
 
 @torch.no_grad()
 def calibrate_vox_head_on_real_val(model, dl_va, device):
-    """Finds optimal 2-parameter (scale a, bias b) on held-out real SCNet val logits and folds into head Conv1d!"""
     model.eval()
     all_l, all_t = [], []
     for mel, tgt in dl_va:
@@ -907,7 +1132,6 @@ def calibrate_vox_head_on_real_val(model, dl_va, device):
     raw_bias = float(p0.mean() - T_vec.mean())
     raw_mae = float(np.mean(np.abs(p0 - T_vec)))
 
-    # Grid search over clean, bounded (a, b) to avoid any overfitting
     best_a, best_b, best_obj = 1.0, 0.0, raw_dec - 0.25 * abs(raw_bias) - 0.15 * raw_mae
     for a in np.linspace(0.75, 1.35, 13):
         for b in np.linspace(-0.45, 0.45, 37):
@@ -932,7 +1156,8 @@ def calibrate_vox_head_on_real_val(model, dl_va, device):
 
 
 def eval_vox_ort(sess, val_real):
-    ys, ps, ts = [], [], []
+    ys, ps, ts, phr_ag = [], [], [], []
+    ker = np.ones(25, np.float32) / 25.0  # 500ms phrase-level smoothing
     for mel_u8, tgt_u8, valid, _, _ in val_real:
         xx = decode_mel_u8(mel_u8[:valid])[None]
         tv = decode_tgt_u8(tgt_u8[:valid])
@@ -940,6 +1165,9 @@ def eval_vox_ort(sess, val_real):
         m = tv >= 0
         if m.any():
             ys.append(tv[m] >= 0.5); ps.append(pr[m]); ts.append(tv[m])
+            p_sm = np.convolve(np.pad(pr[m], 12, mode="edge"), ker, mode="valid")
+            t_sm = np.convolve(np.pad(tv[m], 12, mode="edge"), ker, mode="valid")
+            phr_ag.append(float(np.mean((p_sm >= 0.5) == (t_sm >= 0.5))))
     y_all = np.concatenate(ys); p_all = np.concatenate(ps); t_all = np.concatenate(ts)
     auc = float(roc_auc_score(y_all, p_all))
     ap = float(average_precision_score(y_all, p_all))
@@ -947,8 +1175,9 @@ def eval_vox_ort(sess, val_real):
     dec = float(np.mean((p_all >= 0.5) == y_all))
     corr = float(np.corrcoef(p_all, t_all)[0, 1])
     bias = float(p_all.mean() - t_all.mean())
+    phrase = float(np.mean(phr_ag)) if phr_ag else dec
     return {
-        "auc": auc, "ap": ap, "f1": f1, "dec": dec, "corr": corr, "bias": bias,
+        "auc": auc, "ap": ap, "f1": f1, "dec": dec, "phrase": phrase, "corr": corr, "bias": bias,
         "score": 0.45 * auc + 0.45 * dec + 0.10 * corr - 0.15 * abs(bias),
     }
 
@@ -962,7 +1191,7 @@ def run_labeling(args, n_cpus, t_global):
         print("[2/5] Downloading SCNet teacher (MIT)...", flush=True)
         download_file("https://huggingface.co/sneoww98/KittyTune-AutoMix/resolve/main/scnet.int8.onnx", scnet_path)
 
-    # Immediate 1-clip SCNet contract self-test (fails in 2s instead of 20m if anything mismatches!)
+    # Instant 2-second SCNet contract self-test
     import onnxruntime as _ort_chk
     _so_chk = _ort_chk.SessionOptions(); _so_chk.intra_op_num_threads = min(2, n_cpus); _so_chk.inter_op_num_threads = 1
     _sess_chk = _ort_chk.InferenceSession(scnet_path, _so_chk, providers=["CPUExecutionProvider"])
@@ -971,20 +1200,18 @@ def run_labeling(args, n_cpus, t_global):
     print(f"[check] SCNet self-test OK: input={_sess_chk.get_inputs()[0].shape}, share_len={len(_sh_chk)}", flush=True)
     del _sess_chk
 
-    dual_window = True
     n_workers = min(4, max(1, n_cpus // 2)) if n_cpus >= 4 else 1
     threads_per_worker = max(1, n_cpus // n_workers)
-    print(f"[2/5] Shard {args.shard_idx}/{args.num_shards}: Labeling {len(files)} clips (fma_{used_ds}, dual 11s) with SCNet ({n_workers}x{threads_per_worker}t)...", flush=True)
+    print(f"[2/5] Shard {args.shard_idx}/{args.num_shards}: Labeling {len(files)} clips (fma_{used_ds}, 3x overlap-add SCNet) ({n_workers}x{threads_per_worker}t)...", flush=True)
 
     real_items, clean_beds = [], []
     t0 = time.time()
     label_cap_min = args.max_minutes if args.mode == "label" else min(130.0, args.max_minutes * 0.43)
-    tasks = [(f, dual_window) for f in files]
     done_cnt = n_err = 0
     with ProcessPoolExecutor(
         max_workers=n_workers, initializer=_init_scnet_worker, initargs=(scnet_path, threads_per_worker)
     ) as ex:
-        futs = [ex.submit(_label_one_clip, tk) for tk in tasks]
+        futs = [ex.submit(_label_one_clip, f) for f in files]
         for fut in as_completed(futs):
             done_cnt += 1
             res = fut.result()
@@ -998,11 +1225,11 @@ def run_labeling(args, n_cpus, t_global):
                 real_items.append((mel_u8, tgt_u8, take, mean_sh, False))
                 if len(clean_beds) < 55 and max_sh < 0.14:
                     clean_beds.append(fpath)
-                if len(real_items) % 100 == 0:
+                if len(real_items) % 80 == 0:
                     r = (time.time() - t0) / len(real_items)
                     rem = max(0, len(files) - done_cnt)
                     print(f"  shard {args.shard_idx}: labeled {len(real_items)}/{len(files)} ({r:.2f} s/clip eff, beds={len(clean_beds)}, ETA {r*rem/60:.1f}m)", flush=True)
-            if (time.time() - t_global) / 60.0 > label_cap_min and len(real_items) >= 200:
+            if (time.time() - t_global) / 60.0 > label_cap_min and len(real_items) >= 150:
                 print(f"[2/5] Shard {args.shard_idx}: Labeling cap ({label_cap_min:.0f}m) reached at {len(real_items)} clips.", flush=True)
                 for rem_f in futs:
                     rem_f.cancel()
@@ -1010,7 +1237,10 @@ def run_labeling(args, n_cpus, t_global):
 
     print(f"[2/5] Shard {args.shard_idx}: SCNet done ({len(real_items)} clips, {len(clean_beds)} beds, {(time.time()-t_global)/60:.1f}m)", flush=True)
     synth_items = build_synthetic_mixes_shard(
-        args.work_dir, clean_beds, args.shard_idx, args.num_shards, use_librispeech=not args.no_librispeech
+        args.work_dir, clean_beds, args.shard_idx, args.num_shards,
+        use_vocalset=not args.no_vocalset,
+        use_librispeech=not args.no_librispeech,
+        use_ruls=not args.no_ruls,
     )
     shutil.rmtree(mp3_dir, ignore_errors=True)
     gc.collect()
@@ -1020,17 +1250,22 @@ def run_labeling(args, n_cpus, t_global):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--mode", default="all", choices=["label", "train", "all"])
-    ap.add_argument("--work-dir", default="/tmp/kt_vox_v5")
+    ap.add_argument("--work-dir", default="/tmp/kt_vox_v6")
     ap.add_argument("--out-dir", default="out_voxtcn")
     ap.add_argument("--shard-dir", default="shards_voxtcn")
     ap.add_argument("--shard-idx", type=int, default=0)
     ap.add_argument("--num-shards", type=int, default=1)
     ap.add_argument("--dataset", default="medium", choices=["medium", "small"])
-    ap.add_argument("--max-tracks", type=int, default=3600)
-    ap.add_argument("--epochs", type=int, default=40)
+    ap.add_argument("--max-tracks", type=int, default=4000)
+    ap.add_argument("--epochs", type=int, default=30)
+    ap.add_argument("--lr", type=float, default=1.3e-3)
     ap.add_argument("--batch-size", type=int, default=16)
+    ap.add_argument("--resume-ckpt", default="")
+    ap.add_argument("--save-ckpt-only", action="store_true")
+    ap.add_argument("--no-vocalset", action="store_true")
     ap.add_argument("--no-librispeech", action="store_true")
-    ap.add_argument("--max-minutes", type=float, default=315.0)
+    ap.add_argument("--no-ruls", action="store_true")
+    ap.add_argument("--max-minutes", type=float, default=310.0)
     args = ap.parse_args()
 
     t_global = time.time()
@@ -1040,7 +1275,7 @@ def main():
     if device == "cpu":
         torch.set_num_threads(n_cpus)
     os.makedirs(args.work_dir, exist_ok=True); os.makedirs(args.out_dir, exist_ok=True)
-    print(f"=== VoxTCN v5 MAX | mode={args.mode} | device={device} | cpus={n_cpus} | free={shutil.disk_usage(args.work_dir).free/1e9:.1f} GB ===", flush=True)
+    print(f"=== VoxTCN v6 ULTRA | mode={args.mode} | resume={bool(args.resume_ckpt)} | device={device} | cpus={n_cpus} ===", flush=True)
 
     if args.mode == "label":
         os.makedirs(args.shard_dir, exist_ok=True)
@@ -1057,12 +1292,10 @@ def main():
         real_items, synth_items, used_ds = run_labeling(args, n_cpus, t_global)
 
     assert len(real_items) >= 200
-    import onnx
-    import onnxruntime as ort
-    from onnxruntime.quantization import CalibrationDataReader, CalibrationMethod, QuantFormat, QuantType, quantize_static
 
+    # Deterministic split identical across Phase 1 and Phase 2
     r_perm = np.random.default_rng(0).permutation(len(real_items))
-    n_val_r = min(220, max(80, int(len(real_items) * 0.08)))
+    n_val_r = min(220, max(80, int(len(real_items) * 0.09)))
     val_real = [real_items[i] for i in r_perm[:n_val_r]]
     train_items = [real_items[i] for i in r_perm[n_val_r:]] + synth_items
 
@@ -1081,26 +1314,46 @@ def main():
         collate_fn=val_collate, num_workers=0,
     )
 
-    student = VoxTCNv5().to(device)
-    ema = ModelEMA(student, decay=0.995)
+    student = VoxTCNv6Ultra().to(device)
+    ema = ModelEMA(student, decay=0.996 if not args.resume_ckpt else 0.997)
+    best_pt = os.path.join(args.out_dir, "voxtcn_best.pt")
+    ckpt_pt = os.path.join(args.out_dir, "voxtcn_ckpt.pt")
+    best_score, best_va, prev_epochs, hist = -1.0, 1e9, 0, []
+
+    if args.resume_ckpt and os.path.exists(args.resume_ckpt):
+        ck = torch.load(args.resume_ckpt, map_location=device)
+        student.load_state_dict(ck["student"])
+        ema.ema.load_state_dict(ck["ema"])
+        best_score = float(ck.get("best_score", -1.0))
+        best_va = float(ck.get("best_va", 1e9))
+        prev_epochs = int(ck.get("ep_done", 0))
+        hist = list(ck.get("hist", []))
+        if "best_state" in ck:
+            torch.save(ck["best_state"], best_pt)
+        print(f"[resume] Loaded Phase 1 checkpoint: prev_epochs={prev_epochs}, best_score={best_score:.4f}", flush=True)
+
     print(
         f"[3/5] Train={len(train_items)} (real={len(real_items)-n_val_r}, synth={len(synth_items)} | vocal={b_cnt[0]}, mix={b_cnt[1]}, inst/neg={b_cnt[2]}) "
-        f"Val_real={len(val_real)} | VoxTCNv5 params={sum(p.numel() for p in student.parameters())/1e6:.2f}M",
+        f"Val_real={len(val_real)} | VoxTCNv6Ultra params={sum(p.numel() for p in student.parameters())/1e6:.2f}M | lr={args.lr:.1e}",
         flush=True,
     )
 
-    opt = torch.optim.AdamW(student.parameters(), lr=1.2e-3, weight_decay=4e-4)
-    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=1.2e-3, total_steps=len(dl_tr) * args.epochs, pct_start=0.10)
+    opt = torch.optim.AdamW(student.parameters(), lr=args.lr, weight_decay=4e-4)
+    if args.resume_ckpt:
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=len(dl_tr) * args.epochs, eta_min=1e-5)
+    else:
+        sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=args.lr, total_steps=len(dl_tr) * args.epochs, pct_start=0.10)
+
     use_amp = (device == "cuda")
     scaler = torch.amp.GradScaler("cuda") if use_amp else None
+    ep_done = prev_epochs
+    max_ep_min = 0.0
 
-    best_pt, best_score, ep_done = os.path.join(args.out_dir, "voxtcn_best.pt"), -1.0, 0
-    best_va = 1e9
-    hist = []
     for ep in range(args.epochs):
         elapsed = (time.time() - t_global) / 60.0
-        if ep >= 12 and elapsed >= args.max_minutes:
-            print(f"[3/5] Time budget ({elapsed:.1f}m) reached — exporting best EMA checkpoint!", flush=True)
+        est_next = max_ep_min * 1.15 if max_ep_min > 0 else 0.0
+        if ep >= 1 and (elapsed + est_next) >= args.max_minutes:
+            print(f"[3/5] Safe time stop ({elapsed:.1f}m + est {est_next:.1f}m >= {args.max_minutes:.0f}m) at epoch {ep_done}!", flush=True)
             break
         t_ep = time.time(); student.train(); tr_l, nb_tr = 0.0, 0
         for mel, tgt in dl_tr:
@@ -1108,7 +1361,7 @@ def main():
             mel_d, tgt_d = mel.to(device, non_blocking=use_amp), tgt.to(device, non_blocking=use_amp)
             if use_amp:
                 with torch.amp.autocast("cuda"):
-                    loss = vox_v5_loss(student(mel_d), tgt_d)
+                    loss = vox_v6_loss(student(mel_d), tgt_d)
                 if loss is None:
                     continue
                 scaler.scale(loss).backward()
@@ -1116,7 +1369,7 @@ def main():
                 torch.nn.utils.clip_grad_norm_(student.parameters(), 2.0)
                 scaler.step(opt); scaler.update()
             else:
-                loss = vox_v5_loss(student(mel_d), tgt_d)
+                loss = vox_v6_loss(student(mel_d), tgt_d)
                 if loss is None:
                     continue
                 loss.backward()
@@ -1126,13 +1379,14 @@ def main():
             ema.update(student)
             tr_l += loss.item(); nb_tr += 1
 
-        eval_net = ema.ema if ep >= 5 else student
+        use_ema = (prev_epochs + ep) >= 5
+        eval_net = ema.ema if use_ema else student
         eval_net.eval(); va_l, nb_va = 0.0, 0
         ys_ep, ps_ep, ts_ep = [], [], []
         with torch.no_grad():
             for mel, tgt in dl_va:
                 logits = eval_net(mel.to(device))
-                loss = vox_v5_loss(logits, tgt.to(device))
+                loss = vox_v6_loss(logits, tgt.to(device))
                 if loss is not None:
                     va_l += loss.item(); nb_va += 1
                 probs = torch.sigmoid(logits.squeeze(-1)).cpu().numpy()
@@ -1146,17 +1400,39 @@ def main():
         ep_dec = float(np.mean((p_all >= 0.5) == y_all))
         ep_bias = float(p_all.mean() - t_all.mean())
         ep_score = 0.50 * ep_auc + 0.50 * ep_dec - 0.15 * abs(ep_bias)
-        ep_done = ep + 1
+        ep_done = prev_epochs + ep + 1
         hist.append((ep_done, tr_l / max(nb_tr, 1), va_l, ep_auc, ep_dec))
-        tag = "EMA" if ep >= 5 else "RAW"
+        tag = "EMA" if use_ema else "RAW"
         print(
-            f"  ep {ep_done:2d}/{args.epochs} [{tag}] | tr={tr_l/max(nb_tr,1):.4f} va={va_l:.4f} | "
+            f"  ep {ep_done:2d}/{prev_epochs + args.epochs} [{tag}] | tr={tr_l/max(nb_tr,1):.4f} va={va_l:.4f} | "
             f"AUC={ep_auc:.3f} DecAgree={ep_dec*100:.1f}% Bias={ep_bias:+.3f} | {time.time()-t_ep:.0f}s tot={(time.time()-t_global)/60:.1f}m",
             flush=True,
         )
+        max_ep_min = max(max_ep_min, (time.time() - t_ep) / 60.0)
         if ep_score > best_score:
             best_score = ep_score; best_va = va_l
             torch.save(eval_net.state_dict(), best_pt)
+
+    best_state = torch.load(best_pt, map_location="cpu") if os.path.exists(best_pt) else ema.ema.state_dict()
+    torch.save(
+        {
+            "student": student.state_dict(),
+            "ema": ema.ema.state_dict(),
+            "best_state": best_state,
+            "best_score": best_score,
+            "best_va": best_va,
+            "ep_done": ep_done,
+            "hist": hist,
+        },
+        ckpt_pt,
+    )
+    print(f"[ckpt] Saved checkpoint {ckpt_pt} (ep_done={ep_done}, best_score={best_score:.4f})", flush=True)
+    if args.save_ckpt_only:
+        return
+
+    import onnx
+    import onnxruntime as ort
+    from onnxruntime.quantization import CalibrationDataReader, CalibrationMethod, QuantFormat, QuantType, quantize_static
 
     print("[4/5] Calibrating head on real val, fusing BN & exporting ONNX (FP32 + Auto-Best INT8)...", flush=True)
     student.load_state_dict(torch.load(best_pt, map_location=device))
@@ -1177,11 +1453,15 @@ def main():
     convs = [n.name for n in gm.graph.node if n.op_type == "Conv"]
     assert len(convs) >= 4 and not any(n.op_type == "BatchNormalization" for n in gm.graph.node)
 
-    excl_ops = {"Abs", "ReduceSum", "Greater", "Cast", "Div", "Sub", "ReduceMean", "ReduceMax", "Sigmoid", "Squeeze", "Gather", "Tile", "Slice"}
+    excl_ops = {
+        "Abs", "ReduceSum", "Greater", "Cast", "Div", "Sub", "Neg",
+        "ReduceMean", "ReduceMax", "Sigmoid", "Squeeze", "Gather", "Tile", "Slice",
+        "Softmax", "LayerNormalization", "Pow", "Sqrt", "Resize",
+    }
     nodes_to_exclude = [n.name for n in gm.graph.node if n.op_type in excl_ops]
     nodes_to_exclude += [convs[0], convs[-1]]
     for n in gm.graph.node:
-        if ("front" in n.name and n.op_type in ("Mul", "Concat", "Unsqueeze", "Clip", "Relu")) or ("/se/" in n.name):
+        if ("front" in n.name and n.op_type in ("Mul", "Concat", "Unsqueeze", "Clip", "Relu")) or ("/se/" in n.name) or ("attn" in n.name and n.op_type in ("Add", "Mul", "Concat")):
             nodes_to_exclude.append(n.name)
     nodes_to_exclude = sorted(set(nodes_to_exclude))
 
@@ -1212,10 +1492,13 @@ def main():
     so1 = ort.SessionOptions(); so1.intra_op_num_threads = 1; so1.inter_op_num_threads = 1
     s_fp = ort.InferenceSession(fp32_path, so2, providers=["CPUExecutionProvider"])
     fp_res = eval_vox_ort(s_fp, val_real)
-    print(f"  [FP32] AUC={fp_res['auc']:.3f} DecAgree={fp_res['dec']*100:.1f}% Corr={fp_res['corr']:.3f} Bias={fp_res['bias']:+.3f}", flush=True)
+    print(f"  [FP32] AUC={fp_res['auc']:.3f} Dec={fp_res['dec']*100:.1f}% Phrase500ms={fp_res['phrase']*100:.1f}% Corr={fp_res['corr']:.3f} Bias={fp_res['bias']:+.3f}", flush=True)
 
     best_q_method, best_q_res = None, None
-    for q_name, q_method, q_lim in [("MinMax", CalibrationMethod.MinMax, 110), ("Entropy", CalibrationMethod.Entropy, 72)]:
+    for q_name, q_method, q_lim in [("MinMax", CalibrationMethod.MinMax, 90), ("Entropy", CalibrationMethod.Entropy, 32)]:
+        if q_name == "Entropy" and best_q_res is not None and (time.time() - t_global) / 60.0 > 315.0:
+            print("  [INT8-Entropy] skipped to protect upload time margin", flush=True)
+            continue
         cand_path = os.path.join(args.work_dir, f"voxtcn_int8_{q_name}.onnx")
         try:
             quantize_static(
@@ -1225,7 +1508,7 @@ def main():
             )
             s_cand = ort.InferenceSession(cand_path, so2, providers=["CPUExecutionProvider"])
             res = eval_vox_ort(s_cand, val_real)
-            print(f"  [INT8-{q_name}] AUC={res['auc']:.3f} DecAgree={res['dec']*100:.1f}% Corr={res['corr']:.3f} Bias={res['bias']:+.3f} score={res['score']:.4f}", flush=True)
+            print(f"  [INT8-{q_name}] AUC={res['auc']:.3f} Dec={res['dec']*100:.1f}% Phrase={res['phrase']*100:.1f}% Corr={res['corr']:.3f} Bias={res['bias']:+.3f} score={res['score']:.4f}", flush=True)
             if best_q_res is None or res["score"] > best_q_res["score"]:
                 best_q_method, best_q_res = q_name, res
                 shutil.copy2(cand_path, int8_path)
@@ -1235,12 +1518,12 @@ def main():
             print(f"  [INT8-{q_name}] skipped ({e})", flush=True)
 
     assert best_q_res is not None, "INT8 quantization failed!"
-    print(f"[5/5] Selected INT8 method: {best_q_method} | Evaluating dynamic-T, parity & speed...", flush=True)
+    print(f"[5/5] Selected INT8 method: {best_q_method} | Evaluating dynamic-T (odd & even), parity & speed...", flush=True)
 
     s_i8 = ort.InferenceSession(int8_path, so2, providers=["CPUExecutionProvider"])
     s_i8_1 = ort.InferenceSession(int8_path, so1, providers=["CPUExecutionProvider"])
     assert [o.name for o in s_i8.get_outputs()] == ["presence"]
-    for T_chk in (500, 503, 1000, 1200, 1500):
+    for T_chk in (251, 500, 503, 777, 1001, 1200, 1500):
         assert s_i8.run(None, {"mel": np.zeros((1, T_chk, N_MELS), np.float32)})[0].shape == (1, T_chk)
 
     x0 = decode_mel_u8(val_real[0][0][: min(1200, val_real[0][2])])[None]
@@ -1267,34 +1550,38 @@ def main():
     tgt_vis = decode_tgt_u8(tgt_u8[:v])
     p_plot = s_i8.run(None, {"mel": decode_mel_u8(mel_u8[:v])[None]})[0][0][:v]
     plt.figure(figsize=(12, 3))
-    plt.plot(np.arange(v) / FPS, np.where(tgt_vis >= 0, tgt_vis, np.nan), label="SCNet (teacher)", alpha=0.65)
-    plt.plot(np.arange(v) / FPS, p_plot, label="VoxTCN v5 MAX INT8", alpha=0.9)
-    plt.xlabel("seconds"); plt.ylim(-0.05, 1.05); plt.legend(); plt.title("VoxTCN v5 MAX Vocal Activity (real val clip)")
+    plt.plot(np.arange(v) / FPS, np.where(tgt_vis >= 0, tgt_vis, np.nan), label="SCNet 3x OLA (teacher)", alpha=0.65)
+    plt.plot(np.arange(v) / FPS, p_plot, label="VoxTCN v6 ULTRA INT8", alpha=0.9)
+    plt.xlabel("seconds"); plt.ylim(-0.05, 1.05); plt.legend(); plt.title("VoxTCN v6 ULTRA Vocal Activity (real val clip)")
     plt.savefig(os.path.join(args.out_dir, "voxtcn_curve.png"), dpi=120, bbox_inches="tight"); plt.close()
 
     if hist:
         arr = np.array(hist)
         fig, ax = plt.subplots(1, 2, figsize=(11, 3.5))
         ax[0].plot(arr[:, 0], arr[:, 1], label="train"); ax[0].plot(arr[:, 0], arr[:, 2], label="val")
-        ax[0].set_title("VoxTCN v5 MAX Loss"); ax[0].legend(); ax[0].grid(alpha=0.3)
+        ax[0].set_title("VoxTCN v6 ULTRA Loss"); ax[0].legend(); ax[0].grid(alpha=0.3)
         ax[1].plot(arr[:, 0], arr[:, 3], label="ROC-AUC"); ax[1].plot(arr[:, 0], arr[:, 4], label="DecAgree")
-        ax[1].set_title("VoxTCN v5 MAX Val Metrics"); ax[1].legend(); ax[1].grid(alpha=0.3)
+        ax[1].set_title("VoxTCN v6 ULTRA Val Metrics"); ax[1].legend(); ax[1].grid(alpha=0.3)
         plt.tight_layout()
         plt.savefig(os.path.join(args.out_dir, "voxtcn_train.png"), dpi=120)
         plt.close()
+
+    for tmp_f in (ckpt_pt, best_pt):
+        if os.path.exists(tmp_f):
+            os.remove(tmp_f)
 
     int8_bytes = os.path.getsize(int8_path)
     int8_sha = hashlib.sha256(open(int8_path, "rb").read()).hexdigest()
 
     summary_md = (
-        f"## VoxTCN v5 MAX (`voxtcn_int8.onnx`)\n\n"
+        f"## VoxTCN v6 ULTRA (`voxtcn_int8.onnx`)\n\n"
         f"- **File:** `voxtcn_int8.onnx` (`{int8_bytes:,}` bytes / `{int8_bytes/1e6:.2f} MB`, FP32: `{os.path.getsize(fp32_path)/1e6:.2f} MB`, quant: `{best_q_method}`)\n"
         f"- **SHA-256:** `{int8_sha}`\n"
-        f"- **CPU Speed (~{x0.shape[1]/FPS:.0f}s):** `{ms2:.1f} ms` (2t) / `{ms1:.1f} ms` (1t)\n"
-        f"- **Real Val vs SCNet:** ROC-AUC FP32=`{fp_res['auc']:.3f}`, INT8=**`{best_q_res['auc']:.3f}`** | PR-AUC=`{best_q_res['ap']:.3f}` | F1@0.5=`{best_q_res['f1']:.3f}` | DecAgree=**`{best_q_res['dec']*100:.1f}%`** | Corr=`{best_q_res['corr']:.3f}` | Bias=`{best_q_res['bias']:+.3f}` (head calib a={cal_a:.3f}, b={cal_b:+.3f})\n"
+        f"- **CPU Speed (~{x0.shape[1]/FPS:.0f}s):** **`{ms2:.1f} ms`** (2t) / `{ms1:.1f} ms` (1t)\n"
+        f"- **Real Val vs SCNet (3x OLA):** ROC-AUC FP32=`{fp_res['auc']:.3f}`, INT8=**`{best_q_res['auc']:.3f}`** | PR-AUC=`{best_q_res['ap']:.3f}` | F1@0.5=`{best_q_res['f1']:.3f}` | Frame DecAgree=**`{best_q_res['dec']*100:.1f}%`** | Phrase500ms=**`{best_q_res['phrase']*100:.1f}%`** | Corr=`{best_q_res['corr']:.3f}` | Bias=`{best_q_res['bias']:+.3f}` (calib a={cal_a:.3f}, b={cal_b:+.3f})\n"
         f"- **FP32 vs INT8 parity:** `{np.mean(dec_fi)*100:.2f}%` agree, MAE=`{np.mean(mae_fi):.4f}`, max=`{max(max_fi):.4f}`\n"
         f"- **Silence check (20s):** max=`{float(sil_p.max()):.4f}`, mean=`{float(sil_p.mean()):.4f}`\n"
-        f"- **Dataset & Training:** `fma_{used_ds}` (dual 11s), train `{len(train_items)}` (synth `{len(synth_items)}`), val `{len(val_real)}`, val loss `{best_va:.4f}`, epochs `{ep_done}/{args.epochs}`, total `{(time.time()-t_global)/60:.1f} min`\n"
+        f"- **Dataset & Training:** `fma_{used_ds}` (3x OLA), train `{len(train_items)}` (synth `{len(synth_items)}`), val `{len(val_real)}`, val loss `{best_va:.4f}`, total epochs `{ep_done}`, phase time `{(time.time()-t_global)/60:.1f} min`\n"
     )
     with open(os.path.join(args.out_dir, "voxtcn_summary.md"), "w", encoding="utf-8") as f:
         f.write(summary_md)
