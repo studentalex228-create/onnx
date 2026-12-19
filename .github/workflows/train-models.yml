@@ -1,15 +1,15 @@
-name: Train KittyTune Clean Models v8 TITAN (BeatTCN v8 T/8 RoPE + PCM Hyperpop + Clicks)
+name: Train KittyTune Clean Models v9 OMEGA (BeatTCN v9 + VoxTCN v8)
 
 on:
   workflow_dispatch:
     inputs:
       target:
-        description: "Which model(s) to train (default: beattcn — v8 TITAN; keep VoxTCN v6 or train voxtcn separately)"
+        description: "Which model(s) to train (public repo: both; private free repo: run beattcn then voxtcn to stay under 500MB temp shards)"
         type: choice
-        default: beattcn
+        default: both
         options:
-          - beattcn
           - both
+          - beattcn
           - voxtcn
       dataset:
         description: "FMA dataset (medium = all ~1942 clean CC BY/CC0 songs, auto-fallback to small if disk <26GB)"
@@ -27,44 +27,44 @@ on:
           - ensemble2
           - final0
       beattcn_pcm_hard_ratio:
-        description: "Share of rhythmic FMA tracks to synthesize PCM-level 16th-hat hyperpop + club limiter hard variants (0.30 = ~30%)"
+        description: "Share of rhythmic FMA tracks to synthesize kick-preserving PCM hyperpop hard variants (0.14 = optimal sweet spot)"
         type: string
-        default: "0.30"
+        default: "0.14"
       beattcn_extra_audio_url:
-        description: "Optional URL to extra clean CC BY/CC0 audio archive (.zip/.tar, e.g. MTG-Jamendo electronic/hiphop subset; leave empty for FMA only)"
+        description: "Optional URL to extra clean CC BY/CC0 audio archive (.zip/.tar; leave empty for FMA only)"
         type: string
         default: ""
       beattcn_epochs_p1:
-        description: "BeatTCN v8 TITAN Phase 1 epochs (auto-saves ckpt at 310 min)"
+        description: "BeatTCN v9 OMEGA Phase 1 epochs (auto-saves ckpt at 310 min)"
         type: string
-        default: "32"
+        default: "36"
       beattcn_epochs_p2:
-        description: "BeatTCN v8 TITAN Phase 2 cosine fine-tune epochs (auto-exports at 275 min)"
+        description: "BeatTCN v9 OMEGA Phase 2 cosine fine-tune epochs (auto-exports at 275 min)"
         type: string
-        default: "32"
+        default: "36"
       voxtcn_epochs_p1:
-        description: "VoxTCN Phase 1 epochs (only used if target is voxtcn or both)"
+        description: "VoxTCN v8 TITAN Phase 1 epochs (auto-saves ckpt at 310 min)"
         type: string
         default: "32"
       voxtcn_epochs_p2:
-        description: "VoxTCN Phase 2 cosine fine-tune epochs (only used if target is voxtcn or both)"
+        description: "VoxTCN v8 TITAN Phase 2 cosine fine-tune epochs (auto-exports at 275 min)"
         type: string
         default: "32"
       use_vocalset:
-        description: "VoxTCN: Include VocalSet 1.1 (CC BY 4.0)"
+        description: "VoxTCN v8: Include VocalSet 1.1 (CC BY 4.0)"
         type: boolean
         default: true
       use_librispeech:
-        description: "VoxTCN: Include LibriSpeech dev+test-clean (CC BY 4.0)"
+        description: "VoxTCN v8: Include LibriSpeech dev+test-clean (CC BY 4.0)"
         type: boolean
         default: true
       use_ruls:
-        description: "VoxTCN: Include Russian LibriSpeech RuLS (Public Domain)"
+        description: "VoxTCN v8: Include Russian LibriSpeech RuLS (Public Domain)"
         type: boolean
         default: true
 
 jobs:
-  # ==================== BEATTCN v8 TITAN: STAGE 1 (6x PARALLEL 3-TEACHER ENSEMBLE + PCM HYPERPOP HARD VARIANTS) ====================
+  # ==================== BEATTCN v9 OMEGA: STAGE 1 (6x PARALLEL 3-TEACHER ENSEMBLE + 14% PCM HYPERPOP) ====================
   label-beattcn:
     if: ${{ inputs.target == 'both' || inputs.target == 'beattcn' }}
     runs-on: ubuntu-latest
@@ -95,7 +95,7 @@ jobs:
           pip install --no-cache-dir torch torchaudio --index-url https://download.pytorch.org/whl/cpu
           pip install --no-cache-dir beat-this soxr soundfile librosa pandas scipy matplotlib einops rotary-embedding-torch
 
-      - name: Label BeatTCN v8 shard ${{ matrix.shard }}/6 (${{ inputs.beattcn_teacher }} + PCM hard variants)
+      - name: Label BeatTCN v9 shard ${{ matrix.shard }}/6 (${{ inputs.beattcn_teacher }} + PCM hard)
         env:
           PYTHONUNBUFFERED: "1"
           OMP_NUM_THREADS: "4"
@@ -103,7 +103,7 @@ jobs:
         run: |
           python scripts/train_beattcn.py \
             --mode label \
-            --work-dir /tmp/kt_beat_v8 \
+            --work-dir /tmp/kt_beat_v9 \
             --shard-dir shards_beattcn \
             --shard-idx ${{ matrix.shard }} \
             --num-shards 6 \
@@ -114,15 +114,15 @@ jobs:
             --max-tracks 4000 \
             --max-minutes 200
 
-      - name: Upload BeatTCN v8 shard ${{ matrix.shard }}
+      - name: Upload BeatTCN v9 shard ${{ matrix.shard }}
         uses: actions/upload-artifact@v4
         with:
-          name: beattcn-v8-shard-${{ matrix.shard }}
+          name: beattcn-v9-shard-${{ matrix.shard }}
           path: shards_beattcn/beattcn_shard_${{ matrix.shard }}.npz
           retention-days: 1
           if-no-files-found: error
 
-  # ==================== BEATTCN v8 TITAN: STAGE 2a (PHASE 1 — 5.2h PURE CPU TRAINING) ====================
+  # ==================== BEATTCN v9 OMEGA: STAGE 2a (PHASE 1 — PURE CPU TRAINING) ====================
   train-beattcn-p1:
     needs: [label-beattcn]
     if: ${{ inputs.target == 'both' || inputs.target == 'beattcn' }}
@@ -137,10 +137,10 @@ jobs:
       - name: Pre-flight syntax check
         run: python -m py_compile scripts/train_beattcn.py
 
-      - name: Download all 6 BeatTCN v8 shards
+      - name: Download all 6 BeatTCN v9 shards
         uses: actions/download-artifact@v4
         with:
-          pattern: beattcn-v8-shard-*
+          pattern: beattcn-v9-shard-*
           path: shards_beattcn
           merge-multiple: true
 
@@ -150,7 +150,7 @@ jobs:
           pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
           pip install --no-cache-dir soundfile soxr pandas scipy matplotlib
 
-      - name: Train BeatTCN v8 TITAN — Phase 1 (OneCycleLR + EMA + Analytical Clicks/Hyperpop)
+      - name: Train BeatTCN v9 OMEGA — Phase 1 (OneCycleLR + EMA + Analytical Clicks/Grooves)
         env:
           PYTHONUNBUFFERED: "1"
           OMP_NUM_THREADS: "4"
@@ -158,27 +158,27 @@ jobs:
         run: |
           python scripts/train_beattcn.py \
             --mode train \
-            --work-dir /tmp/kt_beat_v8 \
+            --work-dir /tmp/kt_beat_v9 \
             --shard-dir shards_beattcn \
             --out-dir ckpt_beattcn \
             --dataset "${{ inputs.dataset }}" \
             --teacher "${{ inputs.beattcn_teacher }}" \
-            --n-synth 96 \
+            --n-synth 80 \
             --epochs "${{ inputs.beattcn_epochs_p1 }}" \
-            --lr 0.0013 \
+            --lr 0.00125 \
             --batch-size 16 \
             --save-ckpt-only \
             --max-minutes 310
 
-      - name: Upload BeatTCN v8 Phase 1 checkpoint
+      - name: Upload BeatTCN v9 Phase 1 checkpoint
         uses: actions/upload-artifact@v4
         with:
-          name: beattcn-v8-ckpt-p1
+          name: beattcn-v9-ckpt-p1
           path: ckpt_beattcn/beattcn_ckpt.pt
           retention-days: 1
           if-no-files-found: error
 
-  # ==================== BEATTCN v8 TITAN: STAGE 2b (PHASE 2 — COSINE FINE-TUNE + BAKED CALIB + INT8 + ORT) ====================
+  # ==================== BEATTCN v9 OMEGA: STAGE 2b (PHASE 2 — COSINE FINE-TUNE + BAKED CALIB + TOPOLOGY-SAFE INT8 + ORT) ====================
   train-beattcn-p2:
     needs: [train-beattcn-p1]
     if: ${{ inputs.target == 'both' || inputs.target == 'beattcn' }}
@@ -193,17 +193,17 @@ jobs:
       - name: Pre-flight syntax check
         run: python -m py_compile scripts/train_beattcn.py
 
-      - name: Download all 6 BeatTCN v8 shards
+      - name: Download all 6 BeatTCN v9 shards
         uses: actions/download-artifact@v4
         with:
-          pattern: beattcn-v8-shard-*
+          pattern: beattcn-v9-shard-*
           path: shards_beattcn
           merge-multiple: true
 
-      - name: Download BeatTCN v8 Phase 1 checkpoint
+      - name: Download BeatTCN v9 Phase 1 checkpoint
         uses: actions/download-artifact@v4
         with:
-          name: beattcn-v8-ckpt-p1
+          name: beattcn-v9-ckpt-p1
           path: ckpt_beattcn
 
       - name: Install CPU PyTorch & ONNX deps
@@ -213,7 +213,7 @@ jobs:
           pip install --no-cache-dir onnx onnxruntime soundfile soxr pandas scipy matplotlib
           python -c "import torch, onnx, onnxruntime; print('Versions:', torch.__version__, onnx.__version__, onnxruntime.__version__)"
 
-      - name: Train BeatTCN v8 TITAN — Phase 2 (Cosine Fine-Tune + Baked Downbeat Calib + INT8 + ORT)
+      - name: Train BeatTCN v9 OMEGA — Phase 2 (Cosine Fine-Tune + Baked Calib + Topology-Safe INT8 + ORT)
         env:
           PYTHONUNBUFFERED: "1"
           OMP_NUM_THREADS: "4"
@@ -221,34 +221,34 @@ jobs:
         run: |
           python scripts/train_beattcn.py \
             --mode train \
-            --work-dir /tmp/kt_beat_v8 \
+            --work-dir /tmp/kt_beat_v9 \
             --shard-dir shards_beattcn \
             --out-dir out_beattcn \
             --resume-ckpt ckpt_beattcn/beattcn_ckpt.pt \
             --dataset "${{ inputs.dataset }}" \
             --teacher "${{ inputs.beattcn_teacher }}" \
-            --n-synth 96 \
+            --n-synth 80 \
             --epochs "${{ inputs.beattcn_epochs_p2 }}" \
-            --lr 0.00032 \
+            --lr 0.00028 \
             --batch-size 16 \
             --max-minutes 275
 
-      - name: Publish BeatTCN v8 TITAN summary
+      - name: Publish BeatTCN v9 OMEGA summary
         if: always()
         run: |
           if [ -f out_beattcn/beattcn_summary.md ]; then
             cat out_beattcn/beattcn_summary.md >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      - name: Upload BeatTCN v8 TITAN models
+      - name: Upload BeatTCN v9 OMEGA models
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: beattcn-v8-titan-models
+          name: beattcn-v9-omega-models
           path: out_beattcn/
           retention-days: 30
 
-  # ==================== VOXTCN (OPTIONAL): STAGE 1 ====================
+  # ==================== VOXTCN v8 TITAN: STAGE 1 (6x PARALLEL 3x-OLA SCNET + VOCALSET + LIBRISPEECH + RULS) ====================
   label-voxtcn:
     if: ${{ inputs.target == 'both' || inputs.target == 'voxtcn' }}
     runs-on: ubuntu-latest
@@ -279,7 +279,7 @@ jobs:
           pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
           pip install --no-cache-dir onnxruntime soundfile librosa soxr pandas scipy mirdata scikit-learn matplotlib
 
-      - name: Label VoxTCN shard ${{ matrix.shard }}/6 (3x OLA SCNet + VocalSet + LibriSpeech + RuLS)
+      - name: Label VoxTCN v8 shard ${{ matrix.shard }}/6 (3x OLA SCNet + Dark-Trap FX + VocalSet + LibriSpeech + RuLS)
         env:
           PYTHONUNBUFFERED: "1"
           OMP_NUM_THREADS: "4"
@@ -300,7 +300,7 @@ jobs:
             --max-minutes 210 \
             $EXTRA_FLAGS
 
-      - name: Upload VoxTCN shard ${{ matrix.shard }}
+      - name: Upload VoxTCN v8 shard ${{ matrix.shard }}
         uses: actions/upload-artifact@v4
         with:
           name: voxtcn-v8-shard-${{ matrix.shard }}
@@ -308,7 +308,7 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
-  # ==================== VOXTCN (OPTIONAL): STAGE 2a ====================
+  # ==================== VOXTCN v8 TITAN: STAGE 2a (PHASE 1 — PURE CPU TRAINING) ====================
   train-voxtcn-p1:
     needs: [label-voxtcn]
     if: ${{ inputs.target == 'both' || inputs.target == 'voxtcn' }}
@@ -323,7 +323,7 @@ jobs:
       - name: Pre-flight syntax check
         run: python -m py_compile scripts/train_voxtcn.py
 
-      - name: Download all 6 VoxTCN shards
+      - name: Download all 6 VoxTCN v8 shards
         uses: actions/download-artifact@v4
         with:
           pattern: voxtcn-v8-shard-*
@@ -336,7 +336,7 @@ jobs:
           pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
           pip install --no-cache-dir soundfile soxr pandas scipy scikit-learn matplotlib
 
-      - name: Train VoxTCN — Phase 1 (OneCycleLR + CutMix + EMA)
+      - name: Train VoxTCN v8 TITAN — Phase 1 (OneCycleLR + CutMix + EMA)
         env:
           PYTHONUNBUFFERED: "1"
           OMP_NUM_THREADS: "4"
@@ -349,12 +349,12 @@ jobs:
             --out-dir ckpt_voxtcn \
             --dataset "${{ inputs.dataset }}" \
             --epochs "${{ inputs.voxtcn_epochs_p1 }}" \
-            --lr 0.0014 \
+            --lr 0.0013 \
             --batch-size 16 \
             --save-ckpt-only \
             --max-minutes 310
 
-      - name: Upload VoxTCN Phase 1 checkpoint
+      - name: Upload VoxTCN v8 Phase 1 checkpoint
         uses: actions/upload-artifact@v4
         with:
           name: voxtcn-v8-ckpt-p1
@@ -362,7 +362,7 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
-  # ==================== VOXTCN (OPTIONAL): STAGE 2b ====================
+  # ==================== VOXTCN v8 TITAN: STAGE 2b (PHASE 2 — COSINE FINE-TUNE + BAKED CALIB + TOPOLOGY-SAFE INT8 + ORT) ====================
   train-voxtcn-p2:
     needs: [train-voxtcn-p1]
     if: ${{ inputs.target == 'both' || inputs.target == 'voxtcn' }}
@@ -377,14 +377,14 @@ jobs:
       - name: Pre-flight syntax check
         run: python -m py_compile scripts/train_voxtcn.py
 
-      - name: Download all 6 VoxTCN shards
+      - name: Download all 6 VoxTCN v8 shards
         uses: actions/download-artifact@v4
         with:
           pattern: voxtcn-v8-shard-*
           path: shards_voxtcn
           merge-multiple: true
 
-      - name: Download VoxTCN Phase 1 checkpoint
+      - name: Download VoxTCN v8 Phase 1 checkpoint
         uses: actions/download-artifact@v4
         with:
           name: voxtcn-v8-ckpt-p1
@@ -397,7 +397,7 @@ jobs:
           pip install --no-cache-dir onnx onnxruntime soundfile soxr pandas scipy scikit-learn matplotlib
           python -c "import torch, onnx, onnxruntime; print('Versions:', torch.__version__, onnx.__version__, onnxruntime.__version__)"
 
-      - name: Train VoxTCN — Phase 2 (Cosine Fine-Tune + Calib + Auto-Best INT8)
+      - name: Train VoxTCN v8 TITAN — Phase 2 (Cosine Fine-Tune + Baked Calib + Topology-Safe INT8 + ORT)
         env:
           PYTHONUNBUFFERED: "1"
           OMP_NUM_THREADS: "4"
@@ -415,17 +415,17 @@ jobs:
             --batch-size 16 \
             --max-minutes 275
 
-      - name: Publish VoxTCN summary
+      - name: Publish VoxTCN v8 TITAN summary
         if: always()
         run: |
           if [ -f out_voxtcn/voxtcn_summary.md ]; then
             cat out_voxtcn/voxtcn_summary.md >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      - name: Upload VoxTCN models
+      - name: Upload VoxTCN v8 TITAN models
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: voxtcn-v8-models
+          name: voxtcn-v8-titan-models
           path: out_voxtcn/
           retention-days: 30
