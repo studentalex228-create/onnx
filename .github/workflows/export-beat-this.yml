@@ -1,0 +1,70 @@
+name: Export Beat This to ONNX
+
+on:
+  workflow_dispatch:
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        model: [final0, small0]
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install
+        run: |
+          pip install --no-cache-dir torch==2.5.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cpu
+          pip install --no-cache-dir beat-this einops soxr rotary-embedding-torch "numpy<2.3" onnx==1.17.0 onnxruntime==1.20.1
+
+      - name: Export and check
+        env:
+          MODEL: ${{ matrix.model }}
+        run: |
+          cat > export.py <<'PY'
+          import os
+          import numpy as np
+          import onnxruntime as ort
+          import torch
+          from beat_this.inference import load_model
+
+          name = os.environ["MODEL"]
+          model = load_model(name, device="cpu").eval()
+
+          class Wrap(torch.nn.Module):
+              def __init__(self, m):
+                  super().__init__()
+                  self.m = m
+              def forward(self, x):
+                  out = self.m(x)
+                  return out["beat"], out["downbeat"]
+
+          net = Wrap(model).eval()
+          path = f"beat_this_{name}.onnx"
+          dummy = torch.zeros(1, 1500, 128)
+          torch.onnx.export(
+              net, (dummy,), path, opset_version=17, dynamo=False,
+              input_names=["input_spectrogram"], output_names=["beat", "downbeat"],
+              dynamic_axes={"input_spectrogram": {0: "batch"}, "beat": {0: "batch"}, "downbeat": {0: "batch"}},
+          )
+
+          x = torch.from_numpy(np.random.default_rng(0).uniform(0, 6, (1, 1500, 128)).astype(np.float32))
+          with torch.no_grad():
+              ref = net(x)
+          sess = ort.InferenceSession(path, providers=["CPUExecutionProvider"])
+          got = sess.run(None, {"input_spectrogram": x.numpy()})
+          diff = max(float(np.abs(r.numpy() - g).max()) for r, g in zip(ref, got))
+          print(f"[check] max difference PyTorch vs ONNX: {diff:.5f}")
+          print(f"[size] {os.path.getsize(path) / 1e6:.1f} MB")
+          assert diff < 0.02, "ONNX output differs from the original model"
+          PY
+          python export.py
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: beat-this-${{ matrix.model }}-onnx
+          path: "*.onnx"
+          retention-days: 30
