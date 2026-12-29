@@ -1650,8 +1650,13 @@ def main():
     perm = np.random.default_rng(0).permutation(len(real_items))
     n_val = min(220, max(80, int(len(real_items) * 0.09)))
     val_items = [real_items[i] for i in perm[:n_val]]
+    test_items = [real_items[i] for i in perm[n_val : 2 * n_val]]  # never used for selection/calibration
+    held = {r[1][:450].tobytes() for r in val_items + test_items}
+    n_before = len(pcm_hard_items)
+    pcm_hard_items = [h for h in pcm_hard_items if h[1][:450].tobytes() not in held]
+    print(f"[split] removed {n_before - len(pcm_hard_items)} PCM-hard twins of val/test tracks", flush=True)
     synth_items = build_analytical_synth_items(args.n_synth) if args.n_synth > 0 else []
-    train_items = [real_items[i] for i in perm[n_val:]] + pcm_hard_items + synth_items
+    train_items = [real_items[i] for i in perm[2 * n_val:]] + pcm_hard_items + synth_items
 
     dl_tr = torch.utils.data.DataLoader(
         InMemDistillSet(train_items, True), batch_size=args.batch_size, shuffle=True,
@@ -1679,7 +1684,7 @@ def main():
         print(f"[resume] Loaded Phase 1 checkpoint: prev_epochs={prev_epochs}, best_score={best_score:.4f}", flush=True)
 
     print(
-        f"[3/5] Train={len(train_items)} (real={len(real_items)-n_val}, pcm_hard={len(pcm_hard_items)}, synth={len(synth_items)}) "
+        f"[3/5] Train={len(train_items)} (real={len(real_items)-2*n_val}, test={len(test_items)}, pcm_hard={len(pcm_hard_items)}, synth={len(synth_items)}) "
         f"Val_real={len(val_items)} | BeatTCNv9Omega params={sum(p.numel() for p in student.parameters())/1e6:.2f}M | lr={args.lr:.1e}",
         flush=True,
     )
@@ -1915,6 +1920,10 @@ def main():
             print(f"  [INT8-{q_name}] skipped ({e})", flush=True)
 
     assert best_q_res is not None, "INT8 quantization failed!"
+    s_test = ort.InferenceSession(int8_path, providers=["CPUExecutionProvider"])
+    t_res = eval_ort_session(s_test, test_items)
+    print(f"[TEST] INT8 vs teacher on unseen tracks: BeatF1={t_res['bf1']:.3f} DownF1={t_res['df1']:.3f} "
+          f"Strict30={t_res['g_30']}/{t_res['g_tot']}", flush=True)
     ort_path = try_export_ort(int8_path)
     print(f"[5/5] Selected INT8 method: {best_q_method} | Benchmarking speed, grooves, 16th hats, clicks & waltz...", flush=True)
 

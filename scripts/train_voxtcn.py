@@ -674,7 +674,7 @@ def build_synthetic_mixes_shard(work_dir, clean_beds, shard_idx=0, num_shards=1,
                 flacs = sorted([m for m in tf.getmembers() if m.name.endswith(".flac")], key=lambda m: m.name)
                 my_flacs = [m for idx_m, m in enumerate(flacs) if (idx_m % max(1, num_shards // 2)) == (shard_idx // 2)]
                 rng.shuffle(my_flacs)
-                for m in my_flacs[: target_libri + 60]:
+                for m in sorted(my_flacs[: target_libri + 60], key=lambda m: m.offset):
                     safe_tar_extract(tf, m, ls_dir)
             os.remove(ls_tar)
             flac_paths = sorted(glob.glob(os.path.join(ls_dir, "**", "*.flac"), recursive=True))
@@ -723,7 +723,7 @@ def build_synthetic_mixes_shard(work_dir, clean_beds, shard_idx=0, num_shards=1,
                     wavs = sorted([m for m in tf.getmembers() if m.name.lower().endswith((".wav", ".flac"))], key=lambda m: m.name)
                     my_wavs = [m for idx_m, m in enumerate(wavs) if (idx_m % num_shards) == shard_idx]
                     rng.shuffle(my_wavs)
-                    for m in my_wavs[: target_ru + 50]:
+                    for m in sorted(my_wavs[: target_ru + 50], key=lambda m: m.offset):
                         safe_tar_extract(tf, m, ru_dir)
                 os.remove(ru_tar)
                 ru_paths = sorted(glob.glob(os.path.join(ru_dir, "**", "*.wav"), recursive=True) + glob.glob(os.path.join(ru_dir, "**", "*.flac"), recursive=True))
@@ -1376,7 +1376,8 @@ def main():
     r_perm = np.random.default_rng(0).permutation(len(real_items))
     n_val_r = min(220, max(80, int(len(real_items) * 0.09)))
     val_real = [real_items[i] for i in r_perm[:n_val_r]]
-    train_items = [real_items[i] for i in r_perm[n_val_r:]] + synth_items
+    test_real = [real_items[i] for i in r_perm[n_val_r : 2 * n_val_r]]  # never used for selection/calibration
+    train_items = [real_items[i] for i in r_perm[2 * n_val_r:]] + synth_items
 
     buckets = [0 if it[3] >= 0.25 else (1 if it[3] >= 0.05 else 2) for it in train_items]
     b_cnt = [max(1, buckets.count(b)) for b in (0, 1, 2)]
@@ -1412,7 +1413,7 @@ def main():
         print(f"[resume] Loaded Phase 1 checkpoint: prev_epochs={prev_epochs}, best_score={best_score:.4f}", flush=True)
 
     print(
-        f"[3/5] Train={len(train_items)} (real={len(real_items)-n_val_r}, synth={len(synth_items)} | vocal={b_cnt[0]}, mix={b_cnt[1]}, inst/neg={b_cnt[2]}) "
+        f"[3/5] Train={len(train_items)} (real={len(real_items)-2*n_val_r}, test={len(test_real)}, synth={len(synth_items)} | vocal={b_cnt[0]}, mix={b_cnt[1]}, inst/neg={b_cnt[2]}) "
         f"Val_real={len(val_real)} | VoxTCNv8Titan params={sum(p.numel() for p in student.parameters())/1e6:.2f}M | lr={args.lr:.1e}",
         flush=True,
     )
@@ -1639,6 +1640,8 @@ def main():
             print(f"  [INT8-{q_name}] skipped ({e})", flush=True)
 
     assert best_q_res is not None, "INT8 quantization failed!"
+    t_res = eval_vox_ort(ort.InferenceSession(int8_path, providers=["CPUExecutionProvider"]), test_real)
+    print(f"[TEST] INT8 vs SCNet on unseen tracks: AUC={t_res['auc']:.3f} Dec={t_res['dec']*100:.1f}% Corr={t_res['corr']:.3f}", flush=True)
     ort_path = try_export_ort(int8_path)
     print(f"[5/5] Selected INT8 method: {best_q_method} | Evaluating dynamic-T (odd & even), parity & speed...", flush=True)
 
