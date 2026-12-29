@@ -163,7 +163,7 @@ jobs:
             --out-dir ckpt_beattcn \
             --dataset "${{ inputs.dataset }}" \
             --teacher "${{ inputs.beattcn_teacher }}" \
-            --n-synth 80 \
+            --n-synth 240 \
             --epochs "${{ inputs.beattcn_epochs_p1 }}" \
             --lr 0.00125 \
             --batch-size 16 \
@@ -227,7 +227,7 @@ jobs:
             --resume-ckpt ckpt_beattcn/beattcn_ckpt.pt \
             --dataset "${{ inputs.dataset }}" \
             --teacher "${{ inputs.beattcn_teacher }}" \
-            --n-synth 80 \
+            --n-synth 240 \
             --epochs "${{ inputs.beattcn_epochs_p2 }}" \
             --lr 0.00028 \
             --batch-size 16 \
